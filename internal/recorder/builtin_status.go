@@ -74,9 +74,9 @@ func updateBuiltinStatus(platform, roomID, anchorName, avatar, quality, statusMs
 			} else {
 				sTime = oldTask.startTime
 			}
-		} else if statusMsg == "未开播等待中" || statusMsg == "断流缓冲中" || statusMsg == "已暂停" || statusMsg == "配置重载中" {
-			// 配置热重载（切换视频水印等）导致的中断不是下播，不能误报通知
-			if isBuiltinLiveStatus(oldTask.Status) && !isConfigRestart(key) {
+		} else if statusMsg == "未开播等待中" || statusMsg == "断流缓冲中" || statusMsg == "已暂停" || statusMsg == "配置重载中" || statusMsg == "花屏重录中" || statusMsg == "假死重连中" || statusMsg == "切换存储中" {
+			// 配置热重载、花屏重录、假死重连、换盘切段等主动无缝重开不是下播，不能误报下播通知
+			if isBuiltinLiveStatus(oldTask.Status) && !isSilentRestart(key) {
 				// ✨ 防抖判定：防下播通知连发
 				cacheKey := "offline_" + key
 				if last, has := builtinNotifyDebounce.Load(cacheKey); !has || time.Since(last.(time.Time)) > 3*time.Minute {
@@ -147,6 +147,8 @@ func updateBuiltinStatus(platform, roomID, anchorName, avatar, quality, statusMs
 		Window:          taskFlags.Window,
 		Highlight:       taskFlags.Highlight,
 		HighlightOnly:   taskFlags.HighlightOnly,
+		TitleBlock:      taskFlags.TitleBlock,
+		Danmaku:         taskFlags.Danmaku,
 		startTime:       sTime,
 	})
 
@@ -175,6 +177,12 @@ func resumeStatusAfterUnpause(cur string) string {
 		return "监控中"
 	}
 	return cur
+}
+
+// isSilentRestart 判定当前任务中断是否属于内部主动无缝重开（配置重载、花屏重录、
+// 假死流重连、录制中途换盘切段），这类中断流仍在线，不应误发下播通知。
+func isSilentRestart(key string) bool {
+	return isConfigRestart(key) || isFlawRestart(key) || isStallRestart(key) || isDiskSwitchRestart(key)
 }
 
 // clearBuiltinDebounce 清理某任务的上下播通知防抖记录。
@@ -221,7 +229,7 @@ func updateBuiltinNameInTxt(platform, roomID, anchorName string) {
 	}
 
 	if changed {
-		os.WriteFile("builtin_urls.txt", []byte(strings.Join(lines, "\n")+"\n"), 0644)
+		_ = writeBuiltinURLsFile([]byte(strings.Join(lines, "\n") + "\n"))
 	}
 }
 

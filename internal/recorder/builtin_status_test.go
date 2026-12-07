@@ -1,6 +1,8 @@
 package recorder
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -151,5 +153,71 @@ func TestClearBuiltinDebounceOnTaskRemoval(t *testing.T) {
 	clearBuiltinDebounce(key)
 	if _, ok := builtinNotifyDebounce.Load("live_" + otherKey); !ok {
 		t.Error("清理不应影响其他任务的防抖记录")
+	}
+}
+
+// 回归：花屏重录期间状态切换不得触发「下播通知」。
+func TestFlawRestartDoesNotTriggerOfflineNotify(t *testing.T) {
+	const platform, room = "Douyin", "regression_flaw_notify"
+	key := platform + "_" + room
+
+	oldHooks := hooks
+	var notified []string
+	hooks.Notify = func(title, _ string) {
+		notified = append(notified, title)
+	}
+	t.Cleanup(func() {
+		hooks = oldHooks
+		builtinStatusMap.Delete(key)
+		builtinTaskStates.Delete(key)
+		clearBuiltinDebounce(key)
+		clearFlawRestart(key)
+	})
+
+	builtinTaskStates.Store(key, "running")
+	updateBuiltinStatus(platform, room, "测试主播", "", "uhd", "录制中")
+	notified = nil // 忽略首次开播通知
+
+	markFlawRestart(key)
+	updateBuiltinStatus(platform, room, "测试主播", "", "uhd", "花屏重录中")
+	if len(notified) != 0 {
+		t.Fatalf("花屏重录不应触发下播通知，实际收到: %v", notified)
+	}
+}
+
+// 验证 getBuiltinAnchorSizeStr 命中缓存时返回快照而不重复扫盘。
+func TestAnchorSizeCache(t *testing.T) {
+	oldCfg := *Config()
+	defer SetConfig(&oldCfg)
+	defer invalidateAnchorSizeCache()
+
+	root := t.TempDir()
+	SetConfig(&BuiltinConfig{SavePath: root})
+	invalidateAnchorSizeCache()
+
+	anchorDir := filepath.Join(root, "缓存主播")
+	if err := os.MkdirAll(anchorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(anchorDir, "a.ts"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	first := getBuiltinAnchorSizeStr("缓存主播")
+	if first != "2.00 KB" {
+		t.Fatalf("首次计算应为 2.00 KB，实际 %q", first)
+	}
+
+	// TTL 内写新文件应命中缓存返回旧值
+	if err := os.WriteFile(filepath.Join(anchorDir, "b.ts"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if second := getBuiltinAnchorSizeStr("缓存主播"); second != first {
+		t.Fatalf("TTL 内应命中缓存 %q，实际 %q", first, second)
+	}
+
+	invalidateAnchorSizeCache()
+	if refreshed := getBuiltinAnchorSizeStr("缓存主播"); refreshed != "6.00 KB" {
+		t.Fatalf("清空缓存后应重新计算为 6.00 KB，实际 %q", refreshed)
 	}
 }

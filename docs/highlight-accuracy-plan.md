@@ -234,7 +234,7 @@ hleval -labels labels.jsonl -clips <录像目录> [-ffmpeg <path>] [-cache <dir>
 2. **加一个 `keep_source_days` 配置**：线上保留 N 天源文件再删。简单但吃磁盘
    （线上 1080p 竖屏 360MB/15min，一晚几十 GB）。
 3. **只在标注阶段拉取**：SSH 上去按需 `rsync` 未删除的切片。被动、不可靠。
-   ⚠️ 2026-09-23 实测：**本机到 xyx.homes 的 SSH 当前不通**（IPv6 直连
+   ⚠️ 2026-09-23 实测：**本机到生产服务器的 SSH 当前不通**（IPv6 直连
    `Network is unreachable`，域名被代理 DNS 劫持成 fake-ip `198.18.0.12`），
    所以这条路线暂时不可用 —— 更说明方案 1 是对的。
 

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -16,37 +18,39 @@ import (
 // 原本散落的 builtin_config.json / builtin_cookies.json / bilibili_config.json
 // 已合并为 builtin / bilibili 两个子对象，统一落在同一个 config.json 内。
 type Config struct {
-	ScanInterval       int      `json:"scanInterval"`
-	Workers            int      `json:"workers"`
-	Rate               int      `json:"rate"`
-	DayRate            int      `json:"dayRate"`
-	NightRate          int      `json:"nightRate"`
-	EmailInterval      int      `json:"emailInterval"`
-	Running            bool     `json:"running"`
-	AutoRetry          bool     `json:"autoRetry"`
-	MaxRetry           int      `json:"maxRetry"`
-	EnableLogs         bool     `json:"enableLogs"`
-	LogLevel           string   `json:"logLevel"`
-	Dirs               []string `json:"dirs"`
-	RemoteServer       string   `json:"remoteServer"`
-	RemoteUser         string   `json:"remoteUser"`
-	RemotePass         string   `json:"remotePass"`
-	LiveConfigPath     string   `json:"liveConfigPath"`
-	RecorderContainer  string   `json:"recorderContainer"`
-	RecorderConfigPath string   `json:"recorderConfigPath"`
-	MailFrom           string   `json:"mailFrom"`
-	MailAuthCode       string   `json:"mailAuthCode"`
-	MailTo             string   `json:"mailTo"`
-	MailSMTPHost       string   `json:"mailSmtpHost"`
-	MailSMTPPort       int      `json:"mailSmtpPort"`
-	EnableEncryption   bool     `json:"enableEncryption"`
-	EnableUpload       bool     `json:"enableUpload"`
-	ConvertMP4         bool     `json:"convertMP4"`
-	WechatToken        string   `json:"wechatToken"`
-	TelegramToken      string   `json:"telegramToken"`
-	TelegramChatID     int64    `json:"telegramChatID"`
-	DashboardUser      string   `json:"dashboardUser"`
-	DashboardPass      string   `json:"dashboardPass"`
+	ScanInterval  int      `json:"scanInterval"`
+	Workers       int      `json:"workers"`
+	Rate          int      `json:"rate"`
+	DayRate       int      `json:"dayRate"`
+	NightRate     int      `json:"nightRate"`
+	EmailInterval int      `json:"emailInterval"`
+	Running       bool     `json:"running"`
+	AutoRetry     bool     `json:"autoRetry"`
+	MaxRetry      int      `json:"maxRetry"`
+	EnableLogs    bool     `json:"enableLogs"`
+	LogLevel      string   `json:"logLevel"`
+	Dirs          []string `json:"dirs"`
+	RemoteServer  string   `json:"remoteServer"`
+	RemoteUser    string   `json:"remoteUser"`
+	RemotePass    string   `json:"remotePass"`
+	// RemoteBasePath OpenList 远端存储挂载根目录（默认 "/home"，可自定义如 "/百度网盘"、"/115网盘"、"/"）
+	RemoteBasePath     string `json:"remoteBasePath"`
+	LiveConfigPath     string `json:"liveConfigPath"`
+	RecorderContainer  string `json:"recorderContainer"`
+	RecorderConfigPath string `json:"recorderConfigPath"`
+	MailFrom           string `json:"mailFrom"`
+	MailAuthCode       string `json:"mailAuthCode"`
+	MailTo             string `json:"mailTo"`
+	MailSMTPHost       string `json:"mailSmtpHost"`
+	MailSMTPPort       int    `json:"mailSmtpPort"`
+	EnableEncryption   bool   `json:"enableEncryption"`
+	EnableUpload       bool   `json:"enableUpload"`
+	ConvertMP4         bool   `json:"convertMP4"`
+	WechatToken        string `json:"wechatToken"`
+	TelegramToken      string `json:"telegramToken"`
+	TelegramChatID     int64  `json:"telegramChatID"`
+	DashboardUser      string `json:"dashboardUser"`
+	DashboardPass      string `json:"dashboardPass"`
 
 	// DataDir 运行时数据目录（hash 库 / 成功日志 / 目录状态），默认 ./data
 	DataDir string `json:"dataDir"`
@@ -54,11 +58,34 @@ type Config struct {
 	// Builtin 内置录制引擎配置（原 builtin_config.json + builtin_cookies.json）
 	Builtin BuiltinSettings `json:"builtin"`
 
-	// Bilibili 预留：原 bilibili_config.json（当前代码未消费，仅保留数据不丢）
+	// Bilibili B 站投稿凭据与参数。控制台的投稿功能已移除，本段现在**只被手动 CLI
+	// cmd/bpublish 读取**（sessdata / bili_jct / dedeuserid）；字段必须保留，
+	// 否则 config.json 里这段会在下次保存时被整包替换掉、凭据无处恢复。
 	Bilibili BilibiliSettings `json:"bilibili"`
 }
 
 // BuiltinSettings 内置录制引擎参数（字段名与原 builtin_config.json 完全兼容）。
+// HighlightPoseGateConfig 姿态语义门配置（docs/highlight-spatial-de.md §18c/§19/§21）。
+type HighlightPoseGateConfig struct {
+	Enable bool    `json:"enable"`
+	DetMin float64 `json:"det_min"`
+	// FPS 段内抽帧率，默认 5（奈奎斯特 2.5Hz，覆盖舞曲节拍 1.7~2.3Hz，
+	// 为将来节拍耦合特征免重抽）。非法值（<1 或 >30）回落 5。
+	FPS       int     `json:"fps,omitempty"`
+	VisMin    float64 `json:"vis_min"`
+	FaceMax   float64 `json:"face_max"`
+	KeepRatio float64 `json:"keep_ratio"`
+	// OnnxDll/OnnxModel 运行库与模型路径；空 = exe 同目录默认文件名。
+	OnnxDll   string `json:"onnx_dll,omitempty"`
+	OnnxModel string `json:"onnx_model,omitempty"`
+
+	// 学习型门头段级投票（开封 #7，灰度）：段内头判舞窗占比 ≥ head_frac 才保留段。
+	// 仅会删段不会加段（下行有界）；默认关。空 head_model = 内置灰度模型路径。
+	HeadFilterEnable bool    `json:"head_filter_enable,omitempty"`
+	HeadModel        string  `json:"head_model,omitempty"`
+	HeadFrac         float64 `json:"head_frac,omitempty"`
+}
+
 type BuiltinSettings struct {
 	Quality              string `json:"quality"`
 	SegmentTime          int    `json:"segment_time"`
@@ -72,6 +99,27 @@ type BuiltinSettings struct {
 	WatermarkPosition    string `json:"watermark_position"`
 	WatermarkFontSize    int    `json:"watermark_font_size"`
 	WatermarkFontColor   string `json:"watermark_font_color"`
+
+	// —— 花屏（色度丢失）检测与自动重录 ——
+	// 录制走 -c:v copy 直通落盘，ffmpeg 不解码视频：上游推流端编码异常或丢包导致
+	// 参考帧缺失时，坏数据被原样写进 .ts，ffmpeg 全程不报任何错，播放时表现为
+	// 整块绿/紫/粉色度丢失（俗称花屏），整段录像报废。
+	// 这里在录制中周期性从当前分片尾部抽样帧，统计「异常纯色像素占比」来判定。
+	// 实测：正常直播 ≈0.000、绿幕直播间（20% 人物）≈0.792、整屏绿屏 1.000。
+	//
+	// FlawDetectEnable 总开关，默认关闭。
+	FlawDetectEnable bool `json:"flaw_detect_enable"`
+	// FlawDetectAction 命中后的动作："log" 只记录日志（不改动文件）；
+	// "restart" 立即断流重录并把坏分片标记为 .ts.flaw。
+	// 空或非法值回落 "log"（先观察确认准确率，再切 restart）。
+	FlawDetectAction string `json:"flaw_detect_action"`
+	// FlawDetectInterval 检测间隔（秒），默认 30，下限 10。
+	FlawDetectInterval int `json:"flaw_detect_interval"`
+	// FlawDetectRatio 异常纯色像素占比阈值（0,1]，默认 0.9。
+	FlawDetectRatio float64 `json:"flaw_detect_ratio"`
+	// FlawMaxRestarts 单场最多自动重录次数，默认 3。
+	// 上游推流端编码异常时重连无效，必须设上限防止无限重录。
+	FlawMaxRestarts int `json:"flaw_max_restarts"`
 
 	// Highlight* 高光切片：录制切片落盘后离线分析，自动裁出活跃片段。
 	// 判定用「画面运动量 + 音频能量」双因子，权重默认偏向运动量——
@@ -93,6 +141,16 @@ type BuiltinSettings struct {
 	// 0 = 关闭（默认，与历史行为一致）；(0,1) 启用，灰度推荐 0.8。
 	// 非法值（<0 或 ≥1）在 applyDefaults 回落 0。见 internal/highlight.Options.ExitRatio。
 	HighlightExitRatio float64 `json:"highlight_exit_ratio"`
+	// HighlightMinAC1 段级时序门槛：候选段运动量 lag-1 自相关低于此值则丢弃
+	// （压礼物特效等短促爆发）。0=关闭；(0,1) 启用，灰度推荐 0.15。
+	// 见 internal/highlight.Options.MinAC1 与 docs/highlight-spatial-de.md。
+	HighlightMinAC1 float64 `json:"highlight_min_ac1"`
+	// HighlightPoseGate 姿态语义门（det-aware v3）：候选段抽帧跑人体姿态，
+	// det_rate 低=无人场直接拒，检出秒按 vis/face 判舞蹈，段内通过占比 ≥keep 保留。
+	// 整对象为空或 enable=false 时关闭（默认）。
+	// 段级模拟：非舞秒砍 89% @ 真舞秒损 13%（docs/highlight-spatial-de.md §19）。
+	// 纯 Go 构建下推理不可用，门自动失效（段照常保留）。
+	HighlightPoseGate *HighlightPoseGateConfig `json:"highlight_pose_gate"`
 	// HighlightOnlyUpload 为 true 时，开了高光的主播只上传高光片段，原片保留在本地不上传。
 	// 单主播可用「只传高光:1/0」覆盖。
 	HighlightOnlyUpload bool `json:"highlight_only_upload"`
@@ -105,6 +163,42 @@ type BuiltinSettings struct {
 	// 用指针是为了区分「未配置」（nil → 默认 7 天）与「显式关闭」（0）。
 	// 未开启上传的实例（采集/训练机）不执行清理 —— 那种实例本地就是唯一副本。
 	HighlightSourceRetentionDays *int `json:"highlight_source_retention_days"`
+	// HighlightAnalyzeWorkers 高光分析并行路数（1-4，默认 1 = 历史串行行为）。
+	// 分析要解一遍码 + 跑姿态门推理，多路并行会与录制抢 CPU/磁盘 IO ——
+	// 分析吞吐追不上录制速度时（积压持续增长）才调大，服务器弱机建议 2-3。
+	HighlightAnalyzeWorkers int `json:"highlight_analyze_workers"`
+	// HighlightClaimTTLMin 高光认领保留时长（分钟）。nil = 未配置，默认 120（2 小时）。
+	//
+	// 上传完成后源片会「认领」给高光模块保留，等分析完成再删；保留期一过，
+	// 还没轮到分析的源片会被自动清掉（防止高光循环停摆时把盘写满）。
+	// 分析吞吐追不上录制速度时（2026-10-23 线上大面积 No such file 即由此而来，
+	// 见 docs/highlight-progress.md），把保留期拉长到能盖住排队时长即可，
+	// 无需动代码重编译。合法性见 ClaimTTLMinutes。
+	HighlightClaimTTLMin *int `json:"highlight_claim_ttl_min"`
+
+	// —— 存储溢出护栏：主落盘目录快满时自动把新录制切到备选目录（docs/plans/2026-09-30-storage-fallback.md）——
+	// SavePathFallbacks 备选落盘根目录白名单。只在主目录剩余空间跌破 MinFreeGB 时才切换，
+	// 且只在白名单内选剩余空间最大且达标的目录——绝不自动扫盘乱找。空 = 功能关闭。
+	// 务必使用专用目录：备选目录下的文件与主目录一样按「上传后删源」语义处理。
+	SavePathFallbacks []string `json:"save_path_fallbacks"`
+	// MinFreeGB 主目录剩余空间阈值（GB），低于即视为「满」。配置了备选目录且 ≤0 时默认 10。
+	MinFreeGB float64 `json:"min_free_gb"`
+
+	// OverseasProxy 海外平台（Twitch / SOOP）专用 HTTP/SOCKS5 代理地址（如 http://127.0.0.1:7890）。
+	// 留空时回退进程环境变量 HTTPS_PROXY / ALL_PROXY；不影响国内平台与 OpenList 上传。
+	OverseasProxy string `json:"overseas_proxy,omitempty"`
+
+	// TitleBlockKeywords 全局标题黑名单关键词（逗号/中文逗号/竖线/换行分隔，如 "回放,带货,挂机,睡觉"）。
+	// 开播探测时若直播间标题命中任一关键词则跳过不录，待标题变更后自动恢复。
+	TitleBlockKeywords string `json:"title_block_keywords,omitempty"`
+
+	// —— 轻量弹幕录制（旁路协程，绝不影响主录制） ——
+	// DanmakuEnable 总开关（默认关）；开启后在抖音 / B站 / Twitch 录制时同步产出同名 .xml 弹幕文件。
+	DanmakuEnable bool `json:"danmaku_enable,omitempty"`
+	// DanmakuUpload 是否将产出的 .xml 弹幕随录像一起上传网盘（默认关 = 仅本地留存供回看与高光分析）。
+	DanmakuUpload bool `json:"danmaku_upload,omitempty"`
+	// HighlightDanmakuW 高光切片第三因子「弹幕爆发密度」权重；0 = 关闭（默认，保持既有双因子基线不变）。
+	HighlightDanmakuW float64 `json:"highlight_danmaku_weight,omitempty"`
 
 	// Cookies 原 builtin_cookies.json
 	Cookies BuiltinCookies `json:"cookies"`
@@ -119,7 +213,12 @@ type BuiltinCookies struct {
 	Twitch   string `json:"twitch"`
 }
 
-// BilibiliSettings 原 bilibili_config.json 的完整字段（保持兼容，暂未消费）。
+// BilibiliSettings B 站投稿配置（原 bilibili_config.json 的完整字段 + 自动投稿扩展参数）。
+// Cookie 三件套从浏览器 F12 复制：SESSDATA / bili_jct（即 csrf）/ DedeUserID。
+//
+// 站内自动投稿已下线，本结构现在是 cmd/bpublish（手动上传并投稿单条视频）的凭据与
+// 参数来源；`Enable` 等调度类字段（MinIntervalMinutes/DailyLimit/MaxRetry 等）
+// 已无消费方，仅为 config.json 的历史兼容与 CLI 参数默认值保留。
 type BilibiliSettings struct {
 	Enable        bool   `json:"enable"`
 	SessData      string `json:"sessdata"`
@@ -129,12 +228,63 @@ type BilibiliSettings struct {
 	Tag           string `json:"tag"`
 	TitleTemplate string `json:"titleTemplate"`
 	Desc          string `json:"desc"`
+
+	// —— 自动投稿参数（占位符支持 {streamer} {date} {time} {segments} {duration}）——
+	// Copyright 1=自制 2=转载；转载时 B 站校验 Source 必填。
+	Copyright int `json:"copyright"`
+	// Source 转载来源链接/说明模板。
+	Source string `json:"source"`
+	// Dynamic 同步发一条动态的文案模板；空 = 不填动态。
+	Dynamic string `json:"dynamic"`
+	// NoReprint 是否声明「禁止转载」。
+	NoReprint bool `json:"no_reprint"`
+	// MinIntervalMinutes 两次投稿的最小间隔（分钟）。B 站对网页投稿接口有频控
+	//（code 601 临时频控），限速是全自动投稿的安全阀。
+	MinIntervalMinutes int `json:"min_interval_minutes"`
+	// DailyLimit 每日投稿上限；0 或负值回落默认 20（要更宽就显式调大，
+	// 不提供「无限」档——全自动场景下没有上限等于把账号交给风控）。
+	DailyLimit int `json:"daily_limit"`
+	// MaxRetry 单个高光最多投稿尝试次数，退避间隔随次数翻倍。
+	MaxRetry int `json:"max_retry"`
+	// CoverEnable 自动从高光视频截帧上传封面；nil = 开启（默认）。
+	// 用指针是为了区分「未配置」（默认开）与「显式关闭」。
+	CoverEnable *bool `json:"cover_enable,omitempty"`
+}
+
+// CoverEnabled 返回是否自动截帧封面（未配置 = 开启）。
+func (b BilibiliSettings) CoverEnabled() bool { return b.CoverEnable == nil || *b.CoverEnable }
+
+// ApplyDefaults 补足 B 站投稿配置缺省值（兼容旧 config.json 缺失字段）。
+// 默认分区取舞蹈区（129）：本系统实测场景是跳舞直播；其它场景在控制台改即可。
+func (b *BilibiliSettings) ApplyDefaults() {
+	if b.Tid <= 0 {
+		b.Tid = 129
+	}
+	if b.Tag == "" {
+		b.Tag = "直播,高光"
+	}
+	if b.TitleTemplate == "" {
+		b.TitleTemplate = "【{streamer}】直播高光 {date} {time}"
+	}
+	if b.Copyright != 1 && b.Copyright != 2 {
+		b.Copyright = 1
+	}
+	if b.MinIntervalMinutes <= 0 {
+		b.MinIntervalMinutes = 10
+	}
+	if b.DailyLimit <= 0 {
+		b.DailyLimit = 20
+	}
+	if b.MaxRetry <= 0 {
+		b.MaxRetry = 3
+	}
 }
 
 // CLI 是启动参数快照，仅在 config.json 不存在时用于生成默认配置。
 type CLI struct {
 	Dirs               string
 	Server             string
+	RemoteBasePath     string
 	Workers            int
 	Rate               int
 	DayRate            int
@@ -175,6 +325,7 @@ func Default(cli CLI) Config {
 		Dirs:               dirs,
 		RemoteServer:       cli.Server,
 		RemoteUser:         "admin",
+		RemoteBasePath:     NormalizeRemoteBasePath(cli.RemoteBasePath),
 		LiveConfigPath:     cli.LiveConfigPath,
 		RecorderContainer:  cli.RecorderContainer,
 		RecorderConfigPath: cli.RecorderConfigPath,
@@ -210,6 +361,7 @@ func (c *Config) applyDefaults() {
 	if c.RemoteServer == "" {
 		c.RemoteServer = "http://127.0.0.1:5244"
 	}
+	c.RemoteBasePath = NormalizeRemoteBasePath(c.RemoteBasePath)
 	if c.DataDir == "" {
 		c.DataDir = "./data"
 	}
@@ -220,6 +372,7 @@ func (c *Config) applyDefaults() {
 		c.MailSMTPPort = 587
 	}
 	c.Builtin.ApplyDefaults()
+	c.Bilibili.ApplyDefaults()
 }
 
 // ApplyDefaults 补足内置引擎配置缺省值（兼容旧文件缺失字段）。
@@ -236,6 +389,31 @@ func (b *BuiltinSettings) ApplyDefaults() {
 	if b.SavePath == "" {
 		b.SavePath = "./downloads"
 	}
+	// 存储溢出护栏：归一化备选目录（trim/去空/Clean/去重/去与主目录重复），
+	// 阈值只在配置了备选目录时给缺省 10GB；负值夹到 0（≤0 交由上面补缺省）。
+	primarySave := filepath.Clean(b.SavePath)
+	seenFb := make(map[string]bool, len(b.SavePathFallbacks))
+	fbs := make([]string, 0, len(b.SavePathFallbacks))
+	for _, fb := range b.SavePathFallbacks {
+		fb = filepath.Clean(strings.TrimSpace(fb))
+		if fb == "" || fb == "." || fb == primarySave || seenFb[fb] {
+			continue
+		}
+		seenFb[fb] = true
+		fbs = append(fbs, fb)
+	}
+	b.SavePathFallbacks = fbs
+	if len(b.SavePathFallbacks) > 0 && b.MinFreeGB <= 0 {
+		b.MinFreeGB = 10
+	}
+	if b.MinFreeGB < 0 {
+		b.MinFreeGB = 0
+	}
+	b.OverseasProxy = strings.TrimSpace(b.OverseasProxy)
+	b.TitleBlockKeywords = strings.TrimSpace(b.TitleBlockKeywords)
+	if b.HighlightDanmakuW < 0 {
+		b.HighlightDanmakuW = 0
+	}
 	if b.WatermarkFormat == "" {
 		b.WatermarkFormat = "%Y-%m-%d %H:%M:%S"
 	}
@@ -247,6 +425,24 @@ func (b *BuiltinSettings) ApplyDefaults() {
 	}
 	if b.WatermarkFontColor == "" {
 		b.WatermarkFontColor = "white@0.95"
+	}
+	// 花屏检测：动作只认 log/restart，其它一律回落 log（默认最保守：先观察不动文件）。
+	// 间隔下限 10 秒——单次检测要起一个 ffmpeg 抽帧进程，服务器弱机不能更密。
+	if b.FlawDetectAction != "restart" {
+		b.FlawDetectAction = "log"
+	}
+	if b.FlawDetectInterval <= 0 {
+		b.FlawDetectInterval = 30
+	}
+	if b.FlawDetectInterval < 10 {
+		b.FlawDetectInterval = 10
+	}
+	// 阈值必须落在 (0,1]；越界回落 0.9（POC 实测的安全分界：绿幕 0.79 / 花屏 1.0）。
+	if b.FlawDetectRatio <= 0 || b.FlawDetectRatio > 1 {
+		b.FlawDetectRatio = 0.9
+	}
+	if b.FlawMaxRestarts <= 0 {
+		b.FlawMaxRestarts = 3
 	}
 	// 高光参数：2026-09-24 用 13 条人工标注切片（features_v2）重训的落地候选，
 	// 留一切片 F1 0.842（旧 0.8/0.2 th1.5 仅 0.599），阈值扫描峰在 th≈1.2。
@@ -265,6 +461,41 @@ func (b *BuiltinSettings) ApplyDefaults() {
 	// 迟滞退出比：0=关（默认）；仅 (0,1) 合法，其它回落 0，避免 Select 收到非法比。
 	if b.HighlightExitRatio < 0 || b.HighlightExitRatio >= 1 {
 		b.HighlightExitRatio = 0
+	}
+	// MinAC1: 0=off; only (0,1) legal
+	if b.HighlightMinAC1 < 0 || b.HighlightMinAC1 >= 1 {
+		b.HighlightMinAC1 = 0
+	}
+	// 高光分析并行路数：<1 视为未配置回落 1（串行，历史行为）；上限 4 防止把录制饿死。
+	if b.HighlightAnalyzeWorkers < 1 {
+		b.HighlightAnalyzeWorkers = 1
+	}
+	if b.HighlightAnalyzeWorkers > 4 {
+		b.HighlightAnalyzeWorkers = 4
+	}
+	// 姿态门：未配置→保持 nil（关闭）；enable=false 也视为关闭。开启时逐项回落到定标值。
+	if b.HighlightPoseGate != nil {
+		g := b.HighlightPoseGate
+		if !g.Enable {
+			b.HighlightPoseGate = nil
+		} else {
+			set := func(v, def, lo, hi float64) float64 {
+				if v < lo || v > hi {
+					return def
+				}
+				return v
+			}
+			g.DetMin = set(g.DetMin, 0.2, 0.05, 0.5)
+			g.VisMin = set(g.VisMin, 0.6, 0.3, 0.9)
+			g.FaceMax = set(g.FaceMax, 0.14, 0.05, 0.3)
+			g.KeepRatio = set(g.KeepRatio, 0.5, 0.2, 0.9)
+			if g.FPS < 1 || g.FPS > 30 {
+				g.FPS = 5
+			}
+			if g.HeadFrac < 0.3 || g.HeadFrac > 0.9 {
+				g.HeadFrac = 0.5
+			}
+		}
 	}
 	// 迟滞默认关闭（0）。仅 (0,1) 合法；其它值一律回落 0，避免 Select 收到非法 ExitRatio。
 	if b.HighlightMinDur <= 0 {
@@ -298,6 +529,80 @@ func (b BuiltinSettings) SourceRetentionDays() int {
 		return 0
 	}
 	return *b.HighlightSourceRetentionDays
+}
+
+// 高光认领保留时长的默认值与钳制边界（分钟）。
+const (
+	// defaultHighlightClaimTTLMin 默认 120 = 历史常量 2 小时，未配置时行为完全不变。
+	defaultHighlightClaimTTLMin = 120
+	// minHighlightClaimTTLMin 下限 10 分钟：与磁盘告急时的 PressureTTL 同档，
+	// 再短认领就失去意义（上传完立刻删，高光永远读不到文件）。
+	minHighlightClaimTTLMin = 10
+	// maxHighlightClaimTTLMin 上限 7 天：手滑多打一个 0 不至于把源片保留一个月，
+	// 真要更久可以连着 highlight_source_retention_days 一起调。
+	maxHighlightClaimTTLMin = 7 * 24 * 60
+)
+
+// ClaimTTLMinutes 返回生效的高光认领保留时长（分钟，已钳制）。
+//
+// 未配置（nil）或填了非法值（≤0）回落默认 120；不提供「关闭」档 ——
+// 认领保留期存在的意义就是高光循环停摆时兜底删源，无限保留等于把录制盘写满
+// （历史上 26G 源片堆满磁盘正是认领退化为永久保留导致的）。
+func (b BuiltinSettings) ClaimTTLMinutes() int {
+	if b.HighlightClaimTTLMin == nil || *b.HighlightClaimTTLMin <= 0 {
+		return defaultHighlightClaimTTLMin
+	}
+	if *b.HighlightClaimTTLMin < minHighlightClaimTTLMin {
+		return minHighlightClaimTTLMin
+	}
+	if *b.HighlightClaimTTLMin > maxHighlightClaimTTLMin {
+		return maxHighlightClaimTTLMin
+	}
+	return *b.HighlightClaimTTLMin
+}
+
+// DefaultRemoteBasePath 是未配置 remoteBasePath 时的默认 OpenList 挂载根目录（兼容存量配置）。
+const DefaultRemoteBasePath = "/home"
+
+// SafeUploadSubdir 是远端挂载根目录下隔离上传产物的固定子目录名。
+const SafeUploadSubdir = "_safe_uploads"
+
+// NormalizeRemoteBasePath 规范化 OpenList 远端挂载根目录：
+//   - 空串回退 "/home"（保持历史默认兼容）
+//   - 统一反斜杠为正斜杠，补齐前导 "/"，去掉多余 "/"、".." 穿越与末尾斜杠
+//   - 根挂载 "/" 保留为 "/"
+func NormalizeRemoteBasePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultRemoteBasePath
+	}
+	s = strings.ReplaceAll(s, `\`, "/")
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	cleaned := path.Clean(s)
+	if cleaned == "" || cleaned == "." {
+		return DefaultRemoteBasePath
+	}
+	return cleaned
+}
+
+// RemoteBaseDir 返回归一化后的 OpenList 远端挂载根目录（如 "/home"、"/百度网盘"、"/"）。
+func (c Config) RemoteBaseDir() string {
+	return NormalizeRemoteBasePath(c.RemoteBasePath)
+}
+
+// SafeBaseDir 返回实际上传使用的安全根目录前缀（如 "/home/_safe_uploads"、"/百度网盘/_safe_uploads"、"/_safe_uploads"）。
+// 若用户已显式填到 "_safe_uploads" 层级，则不重复拼接。
+func (c Config) SafeBaseDir() string {
+	base := c.RemoteBaseDir()
+	if base == "/" {
+		return "/" + SafeUploadSubdir
+	}
+	if base == "/"+SafeUploadSubdir || strings.HasSuffix(base, "/"+SafeUploadSubdir) {
+		return base
+	}
+	return base + "/" + SafeUploadSubdir
 }
 
 // DataDirPath 返回生效的数据目录（已补默认值）。

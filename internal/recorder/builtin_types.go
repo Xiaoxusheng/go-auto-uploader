@@ -93,6 +93,18 @@ type BuiltinTaskStatus struct {
 	Highlight int `json:"highlight"`
 	// HighlightOnly 单主播「只上传高光」三态：0=跟随全局，1=只传高光（原片不上传），2=原片与高光都传
 	HighlightOnly int `json:"highlight_only"`
+	// TitleBlock 单主播标题过滤词（"|" 分隔）；空 = 仅跟随全局黑名单
+	TitleBlock string `json:"title_block,omitempty"`
+	// Danmaku 单主播弹幕录制三态：0=跟随全局，1=强制开，2=强制关
+	Danmaku int `json:"danmaku"`
+
+	// —— 运行时可观测指标 ——
+	Bitrate        string `json:"bitrate,omitempty"`
+	LiveTitle      string `json:"live_title,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
+	FlawCount      int    `json:"flaw_count,omitempty"`
+	ReconnectCount int    `json:"reconnect_count,omitempty"`
+	DanmakuCount   int    `json:"danmaku_count,omitempty"`
 
 	startTime time.Time `json:"-"`
 }
@@ -136,6 +148,13 @@ var (
 	builtinCookies     *BuiltinCookieConfig
 	builtinCookieMutex sync.RWMutex
 
+	// builtinShuttingDown 进程停机标记。置位后监控协程在下一轮循环顶部直接退出，
+	// 不再重开录制。用于优雅停机（见 StopAllRecordings / WaitActiveTasks）：
+	// 停机时必须让监控协程停下，否则它会在 RecordStream 收尾返回后又用新 ctx 重开。
+	// 刻意不复用 builtinTaskStates="deleted"：API 层的 delete 会连带改用户手编的
+	// builtin_urls.txt，而停机只该影响内存状态。
+	builtinShuttingDown atomic.Bool
+
 	builtinTaskStates  sync.Map // key: platform_roomID, value: "running", "paused", "deleted"
 	builtinCancels     sync.Map // key: platform_roomID, value: context.CancelFunc
 	builtinCustomNames sync.Map // 内存中保存的自定义名称 (由 txt 提供)
@@ -162,10 +181,11 @@ type BuiltinConfig = config.BuiltinSettings
 // BuiltinCookieConfig 多平台鉴权会话别名。
 type BuiltinCookieConfig = config.BuiltinCookies
 
-// BuiltinPlatform 定义平台扩展必须要实现的公共规范接口
+// BuiltinPlatform 定义平台扩展必须要实现的公共规范接口。
+// ctx 透传给底层 HTTP 请求与风控休眠，使暂停/删除/优雅停机可以即时打断阻塞探测。
 type BuiltinPlatform interface {
 	GetPlatformName() string
-	GetStreamURL(roomID string, quality string) (streamURL string, anchorName string, avatar string, err error)
+	GetStreamURL(ctx context.Context, roomID string, quality string) (streamURL string, anchorName string, avatar string, err error)
 }
 
 // startBuiltinBroadcastDebouncer 启动全局广播防抖守护协程，限制最高刷新频率，聚合高并发状态更新

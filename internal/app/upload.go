@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"upload/internal/ratelimit"
 	"upload/internal/remote"
 	"upload/internal/storage"
 )
@@ -74,17 +75,13 @@ func NewProgressReader(name string, r io.Reader, total int64, taskID string) *Pr
 }
 
 // Read 实现 io.Reader，内嵌限速与进度广播。
+// 限速走全服务共享令牌桶：并发上传共用同一份配额，合计不超过 CurrentRate。
 func (p *ProgressReader) Read(b []byte) (int, error) {
-	startRead := time.Now()
 	n, err := p.r.Read(b)
 	p.read += int64(n)
 
 	if rateMB := CurrentRate(); rateMB > 0 {
-		rate := int64(rateMB) * 1024 * 1024
-		expect := time.Duration(int64(time.Second) * int64(n) / rate)
-		if d := time.Since(startRead); d < expect {
-			time.Sleep(expect - d)
-		}
+		ratelimit.WaitShared(n, int64(rateMB)*1024*1024)
 	}
 
 	if time.Since(p.last) > 500*time.Millisecond {
@@ -281,9 +278,14 @@ func Upload(local, remotePath string, size int64) bool {
 		return true
 	}
 
-	log.Printf("[UPLOAD][REMOTE][ERR] 远端服务器拒绝或异常，状态码: %d 详细报错: %s 文件: %s", putRes.Code, putRes.Message, filepath.Base(local))
-	errMsg := fmt.Sprintf("远端拒绝 (Code: %d, 报错: %s)", putRes.Code, putRes.Message)
-	SendAlert("error", "上传遭拒绝", fmt.Sprintf("文件: %s\n状态码: %d\n详细报错: %s", filepath.Base(local), putRes.Code, putRes.Message))
+	hint := ""
+	if remote.IsStorageNotFoundMessage(putRes.Message) {
+		base := AppCfg().RemoteBaseDir()
+		hint = fmt.Sprintf("（提示：OpenList 未找到远端挂载目录 %q，请在「系统设置 → 远端上传根目录」修改为 OpenList 实际存储挂载路径）", base)
+	}
+	log.Printf("[UPLOAD][REMOTE][ERR] 远端服务器拒绝或异常，状态码: %d 详细报错: %s 目标路径: %s 文件: %s%s", putRes.Code, putRes.Message, remotePath, filepath.Base(local), hint)
+	errMsg := fmt.Sprintf("远端拒绝 (Code: %d, 报错: %s)%s", putRes.Code, putRes.Message, hint)
+	SendAlert("error", "上传遭拒绝", fmt.Sprintf("文件: %s\n远端路径: %s\n状态码: %d\n详细报错: %s%s", filepath.Base(local), remotePath, putRes.Code, putRes.Message, hint))
 
 	if val, exists := LiveTasks.Load(taskID); exists {
 		task := val.(*Task)

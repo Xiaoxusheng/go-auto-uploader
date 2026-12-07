@@ -278,7 +278,9 @@ func handleTelegramCallback(query *tgbotapi.CallbackQuery) {
 
 	case action == "action_list":
 		tgBot.Request(tgbotapi.NewCallback(query.ID, "正在打包装配相册..."))
-		tgHandleList(chatID)
+		if res := tgHandleList(chatID); res != "" {
+			splitAndSendTelegramMsg(chatID, res)
+		}
 
 	case action == "action_status":
 		tgBot.Request(tgbotapi.NewCallback(query.ID, ""))
@@ -795,7 +797,12 @@ func tgHandlePreciseCover(chatID int64, key string) {
 	go func() {
 		log.Printf("[TG-BOT-DEBUG] 📤 正在上传封装封面文件: %s...\n", coverPath)
 		data, readErr := os.ReadFile(coverPath)
-		if readErr == nil {
+		if readErr != nil {
+			log.Printf("[TG-BOT] ⚠️ 封面文件读取失败 %s: %v\n", coverPath, readErr)
+			splitAndSendTelegramMsg(chatID, "⚠️ 画面文件读取失败，请稍后重试。")
+			return
+		}
+		{
 			fileBytes := tgbotapi.FileBytes{
 				Name:  fmt.Sprintf("cover_%d.png", time.Now().UnixMilli()),
 				Bytes: data,
@@ -815,7 +822,10 @@ func tgHandlePreciseCover(chatID int64, key string) {
 			)
 			photo.ReplyMarkup = keyboard
 
-			tgBot.Send(photo)
+			if _, err := tgBot.Send(photo); err != nil {
+				log.Printf("[TG-BOT] ⚠️ 封面上传失败: %v\n", err)
+				splitAndSendTelegramMsg(chatID, "⚠️ 画面提取上传失败（网络波动），请稍后重试。")
+			}
 		}
 	}()
 }
@@ -953,7 +963,9 @@ func handleTelegramCommand(message *tgbotapi.Message) {
 		tgHandleHelp(chatID, sentMsg.MessageID)
 
 	case "list":
-		tgHandleList(chatID)
+		if res := tgHandleList(chatID); res != "" {
+			splitAndSendTelegramMsg(chatID, res)
+		}
 
 	case "status":
 		splitAndSendTelegramMsg(chatID, tgHandleStatus())
@@ -1214,6 +1226,40 @@ func tgHandleUpdateBinary(message *tgbotapi.Message) {
 	}()
 }
 
+// sendMediaGroupWithFallback 相册降级发送器。
+// 职责：优先走 sendMediaGroup 相册聚合发送；失败（链路超时/EOF/单张坏图）时自动降级为
+// 逐张 sendPhoto——单张请求体积小、成功率高，且不会因一张坏图拖死整批；全部失败时返回最后一个错误。
+// 注意：prepareInputMediaForParams 只替换副本，group 内 InputMediaPhoto.Media 仍持有原始 FileBytes，可直接复用。
+func sendMediaGroupWithFallback(chatID int64, group []interface{}) error {
+	mgConfig := tgbotapi.NewMediaGroup(chatID, group)
+	if _, err := tgBot.Send(mgConfig); err == nil {
+		return nil
+	} else {
+		log.Printf("[TG-BOT] ⚠️ 相册聚合发送失败，正在降级为逐张发送: %v\n", err)
+	}
+
+	var lastErr error
+	for _, m := range group {
+		im, ok := m.(tgbotapi.InputMediaPhoto)
+		if !ok {
+			continue
+		}
+		fb, ok := im.Media.(tgbotapi.FileBytes)
+		if !ok {
+			continue
+		}
+		photo := tgbotapi.NewPhoto(chatID, fb)
+		photo.Caption = im.Caption
+		photo.ParseMode = im.ParseMode
+		if _, err := tgBot.Send(photo); err != nil {
+			lastErr = err
+			log.Printf("[TG-BOT] ⚠️ 单图降级发送失败: %v\n", err)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return lastErr
+}
+
 // tgHandleList 获取内存快照遍历发送截图。
 // 职责：提取活跃录制数据，引入 MediaGroup 相册聚合发送机制彻底规避官方 Flood Wait 风控。
 func tgHandleList(chatID int64) string {
@@ -1273,9 +1319,8 @@ func tgHandleList(chatID int64) string {
 
 			// ✨ 核心重构：Telegram 官方接口要求，单个 MediaGroup 最多只能包含 10 个媒体文件
 			if len(mediaGroup) == 10 {
-				mgConfig := tgbotapi.NewMediaGroup(chatID, mediaGroup)
-				if _, err := tgBot.Send(mgConfig); err != nil {
-					log.Printf("[TG-BOT-DEBUG] ⚠️ 相册分块发送失败: %v\n", err)
+				if err := sendMediaGroupWithFallback(chatID, mediaGroup); err != nil {
+					log.Printf("[TG-BOT-DEBUG] ⚠️ 相册分块发送最终失败: %v\n", err)
 				}
 				mediaGroup = nil            // 清理数据，迎接下一批次
 				time.Sleep(1 * time.Second) // 批次发送间稍微节流减压
@@ -1284,9 +1329,9 @@ func tgHandleList(chatID int64) string {
 
 		// 收尾发送不足 10 个的残存媒体文件
 		if len(mediaGroup) > 0 {
-			mgConfig := tgbotapi.NewMediaGroup(chatID, mediaGroup)
-			if _, err := tgBot.Send(mgConfig); err != nil {
-				log.Printf("[TG-BOT-DEBUG] ⚠️ 相册尾块发送失败: %v\n", err)
+			if err := sendMediaGroupWithFallback(chatID, mediaGroup); err != nil {
+				log.Printf("[TG-BOT-DEBUG] ⚠️ 相册尾块发送最终失败: %v\n", err)
+				splitAndSendTelegramMsg(chatID, "⚠️ 相册推送多次失败（网络链路波动），请稍后重试 /list。")
 			}
 		}
 

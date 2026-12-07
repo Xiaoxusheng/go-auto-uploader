@@ -96,8 +96,38 @@ uploader_linux_deploy
 # =========================
 .agent/
 .workbuddy/
+.zcodeignore
+AGENTS.md
 _diag/
+deploy_server/
+docs/HANDOFF-*.md
+docs/POSE_GATE_SERVER_RUNBOOK.md
+docs/highlight-spatial-de.md
+docs/pose-gate-rollout-plan.md
+docs/pose-live-motion.md
+docs/plans/
+continuous_training.ps1
+manual_training.ps1
+training_relay.ps1
+/手动训练.bat
+/训练监控窗.bat
+/连续训练.bat
 release/
 config.json.bak*
 _rel_test.sh
 /分布式文件上传系统-控制台重设计.pdf
+
+# =========================
+# 运行时模型/工具链/产物备份与本地数据（不入库）
+# =========================
+onnxruntime.dll
+yolov8n-pose.onnx
+uploader.exe.bak*
+uploader.exe.nogate*
+wm_shot_*.txt
+_vendor/
+data/
+generated-images/
+_ui_shots/
+标注包_*/
+/*.pdf

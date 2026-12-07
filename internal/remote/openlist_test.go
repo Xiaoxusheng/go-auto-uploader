@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,5 +66,56 @@ func TestOpenListLoginFail(t *testing.T) {
 	c := NewOpenListClient(srv.URL, "u", "p", srv.Client())
 	if err := c.Login(context.Background()); err == nil {
 		t.Fatal("expected login error")
+	}
+}
+
+func TestOpenListVerifyBasePath(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth/login":
+			_, _ = w.Write([]byte(`{"code":200,"data":{"token":"tok-ok"}}`))
+		case "/api/fs/get":
+			if r.Header.Get("Authorization") != "tok-ok" {
+				_, _ = w.Write([]byte(`{"code":401,"message":"unauthorized"}`))
+				return
+			}
+			var req struct {
+				Path string `json:"path"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch req.Path {
+			case "/百度网盘":
+				_, _ = w.Write([]byte(`{"code":200,"message":"success","data":{"name":"百度网盘","is_dir":true}}`))
+			case "/百度网盘/直播归档":
+				_, _ = w.Write([]byte(`{"code":500,"message":"object not found"}`))
+			default:
+				_, _ = w.Write([]byte(`{"code":500,"message":"failed get storage: storage not found"}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewOpenListClient(srv.URL, "admin", "pass", srv.Client())
+	if err := c.Login(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 挂载根存在
+	exists, mountOK, detail, err := c.VerifyBasePath(context.Background(), "/百度网盘")
+	if err != nil || !exists || !mountOK {
+		t.Fatalf("/百度网盘 应通过: exists=%v mountOK=%v detail=%q err=%v", exists, mountOK, detail, err)
+	}
+	// 2. 挂载根存在、子目录待首次上传自动创建
+	exists, mountOK, detail, err = c.VerifyBasePath(context.Background(), "/百度网盘/直播归档")
+	if err != nil || exists || !mountOK {
+		t.Fatalf("/百度网盘/直播归档 应判挂载点可用: exists=%v mountOK=%v detail=%q err=%v", exists, mountOK, detail, err)
+	}
+	// 3. 未挂载的 /home 明确报 storage not found
+	exists, mountOK, detail, err = c.VerifyBasePath(context.Background(), "/home")
+	if err != nil || exists || mountOK || !IsStorageNotFoundMessage(detail) {
+		t.Fatalf("/home 应判存储未找到: exists=%v mountOK=%v detail=%q err=%v", exists, mountOK, detail, err)
 	}
 }

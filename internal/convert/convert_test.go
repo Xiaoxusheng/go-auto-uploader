@@ -24,7 +24,7 @@ func TestIsTSAndArtifact(t *testing.T) {
 	if !IsTS("a.TS") || IsTS("a.mp4") {
 		t.Fatal("IsTS")
 	}
-	if !IsArtifact("x.mp4.part") || IsArtifact("x.ts") {
+	if !IsArtifact("x.mp4.part") || !IsArtifact("x.ts.flaw") || !IsArtifact("x.tmp") || IsArtifact("x.ts") {
 		t.Fatal("IsArtifact")
 	}
 }

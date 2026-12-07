@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -57,8 +58,8 @@ func TestHighlightShouldDeleteSource(t *testing.T) {
 		onlyTarget bool
 		want       bool
 	}{
-		{"认领过的一律删", true, false, false, false, true},
-		{"认领过且已定论的也删", true, true, false, false, true},
+		{"认领过且已定论的必删", true, true, false, false, true},
+		{"认领过但未定论（失败冷却待重试）→ 留着", true, false, false, false, false},
 		{"只传高光 + 有定论 → 删（无需上传凭证）", false, true, false, true, true},
 		{"只传高光但还能重试 → 留着", false, false, false, true, false},
 		{"普通主播 + 有定论 + 已上传 → 删", false, true, true, false, true},
@@ -239,11 +240,29 @@ func swapHighlightTargetDirs(dirs []string) func() {
 	}
 }
 
+// stubAmpleDisk 让「磁盘告急」判定看到充足空间。
+// 认领逻辑依赖真实 statfs，测试机剩余空间不可控，必须显式注入。
+func stubAmpleDisk(t *testing.T) {
+	t.Helper()
+	old := highlightDiskFreeFn
+	highlightDiskFreeFn = func(string) int64 { return 1 << 40 } // 1TB
+	t.Cleanup(func() { highlightDiskFreeFn = old })
+}
+
+// stubTightDisk 让「磁盘告急」判定成立。
+func stubTightDisk(t *testing.T) {
+	t.Helper()
+	old := highlightDiskFreeFn
+	highlightDiskFreeFn = func(string) int64 { return 1 << 30 } // 1GB
+	t.Cleanup(func() { highlightDiskFreeFn = old })
+}
+
 // 回归：上传流程删源前必须被高光拦下。
 //
 // 曾经的故障：pipeline 上传/秒传成功后立刻 os.Remove(源)，而高光要等 3 分钟稳定期
 // 才动手，于是每个切片都以「No such file or directory」收场，产出恒为 0。
 func TestHighlightClaimBlocksRemovalOfPendingClip(t *testing.T) {
+	stubAmpleDisk(t)
 	root := t.TempDir()
 	day := filepath.Join(root, "2026-09-22")
 	if err := os.MkdirAll(day, 0o755); err != nil {
@@ -263,7 +282,9 @@ func TestHighlightClaimBlocksRemovalOfPendingClip(t *testing.T) {
 		t.Fatal("认领后应登记在 highlightClaimed 里")
 	}
 
-	// 分析结束后必须被清理，否则文件会永远留在盘上
+	// 分析结束后必须被清理，否则文件会永远留在盘上。
+	// （真流程里 analyzeClip 完成时必写 AnalyzedAt——这里按「未检出」定论模拟）
+	highlightStateSet(src, highlightEntry{AnalyzedAt: time.Now().Format("2006-01-02 15:04:05")})
 	highlightDisposeSource(src)
 	if _, err := os.Stat(src); !os.IsNotExist(err) {
 		t.Fatalf("释放认领后源文件应被删除，stat err = %v", err)
@@ -275,6 +296,7 @@ func TestHighlightClaimBlocksRemovalOfPendingClip(t *testing.T) {
 
 // 不该被拦的文件：非高光目标、以及高光产物自己（否则会自我递归）。
 func TestHighlightClaimAllowsIrrelevantPaths(t *testing.T) {
+	stubAmpleDisk(t)
 	root := t.TempDir()
 	resetHighlightState(t.TempDir())
 	defer swapHighlightTargetDirs([]string{filepath.ToSlash(root)})()
@@ -306,6 +328,7 @@ func TestHighlightClaimAllowsIrrelevantPaths(t *testing.T) {
 // 但拿去做高光分析只会白跑一次 ffmpeg（"未解析到采样点"），
 // 还会把 pipeline 的正常清理拖到分析结束之后。
 func TestHighlightClaimIgnoresNonClips(t *testing.T) {
+	stubAmpleDisk(t)
 	root := t.TempDir()
 	day := filepath.Join(root, "2026-09-22")
 	if err := os.MkdirAll(day, 0o755); err != nil {
@@ -341,6 +364,7 @@ func TestHighlightClaimIgnoresNonClips(t *testing.T) {
 // 已有定论的切片不再认领（避免白占盘）：已产出高光、明确未检出、失败已达重试上限。
 // 注意「失败但没到上限」仍要认领 —— 留着重试正是这次修的东西。
 func TestHighlightClaimAllowsSettledClips(t *testing.T) {
+	stubAmpleDisk(t)
 	root := t.TempDir()
 	day := filepath.Join(root, "2026-09-22")
 	if err := os.MkdirAll(day, 0o755); err != nil {
@@ -374,18 +398,33 @@ func TestHighlightClaimAllowsSettledClips(t *testing.T) {
 	}
 	highlightDisposeSource(retryable)
 
-	// 失败已达上限 → 放弃
-	gaveUp := mk("gaveup.mp4")
+	// 失败已达上限 → 进入冷却期：不再主动分析，但也不放行删除（留给冷却后的自动重试）
+	cooling := mk("cooling.mp4")
 	for i := 0; i < maxHighlightAttempts; i++ {
-		highlightRecordFailure(gaveUp, errors.New("io"))
+		highlightRecordFailure(cooling, errors.New("io"))
 	}
-	if !highlightClaim(gaveUp) {
-		t.Fatal("失败已达上限的切片不应再被认领")
+	if highlightClaim(cooling) {
+		t.Fatal("冷却期内的失败切片不应放行删除（冷却期满要自动重试）")
+	}
+	highlightDisposeSource(cooling)
+	if _, err := os.Stat(cooling); err != nil {
+		t.Fatal("冷却期内的失败切片不是定论，不应被处置删除")
+	}
+
+	// 重试轮数耗尽 → 真定论，放行
+	exhausted := mk("exhausted.mp4")
+	highlightStateSet(exhausted, highlightEntry{
+		Err: "io", Attempts: maxHighlightAttempts, Rounds: maxHighlightRetryRounds,
+		AnalyzedAt: time.Now().Format("2006-01-02 15:04:05"),
+	})
+	if !highlightClaim(exhausted) {
+		t.Fatal("重试轮数耗尽的切片不应再被认领")
 	}
 }
 
 // 认领超时必须被回收：高光循环若停摆，这些文件会一直占盘。
 func TestHighlightReapStaleClaims(t *testing.T) {
+	stubAmpleDisk(t)
 	root := t.TempDir()
 	resetHighlightState(t.TempDir())
 	defer swapHighlightTargetDirs([]string{filepath.ToSlash(root)})()
@@ -400,7 +439,7 @@ func TestHighlightReapStaleClaims(t *testing.T) {
 		writeSizedFile(t, p, 2<<20)
 	}
 	highlightClaimed.Store(fresh, time.Now())
-	highlightClaimed.Store(stale, time.Now().Add(-highlightClaimTTL-time.Minute))
+	highlightClaimed.Store(stale, time.Now().Add(-highlightClaimTTL()-time.Minute))
 	defer highlightClaimed.Delete(fresh)
 
 	highlightReapStaleClaims()
@@ -413,6 +452,127 @@ func TestHighlightReapStaleClaims(t *testing.T) {
 	}
 	if _, ok := highlightClaimed.Load(fresh); !ok {
 		t.Fatal("未超时的认领记录应保留")
+	}
+}
+
+// 回归：重复扫描不能刷新认领时间戳。
+//
+// 曾经的故障：上传扫描每两分钟对同一文件调一次 highlightClaim，每次都用
+// Store(time.Now()) 重置时刻，2 小时的 TTL 永远不到期 —— 认领退化成「永久保留」，
+// 源片只进不出，最终把 26G 堆到录制盘写满。
+func TestHighlightClaimKeepsFirstClaimTime(t *testing.T) {
+	stubAmpleDisk(t)
+	root := t.TempDir()
+	day := filepath.Join(root, "2026-10-21")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetHighlightState(t.TempDir())
+	defer swapHighlightTargetDirs([]string{filepath.ToSlash(root)})()
+
+	src := filepath.Join(day, "a_001.mp4")
+	writeSizedFile(t, src, 2<<20)
+
+	// 模拟「三小时前就被认领了」的现存记录
+	first := time.Now().Add(-3 * time.Hour)
+	highlightClaimed.Store(src, first)
+
+	if highlightClaim(src) {
+		t.Fatal("认领中的切片不应放行删除")
+	}
+	v, ok := highlightClaimed.Load(src)
+	if !ok {
+		t.Fatal("认领记录不应被清掉")
+	}
+	if ts := v.(time.Time); !ts.Equal(first) {
+		t.Fatalf("重复扫描刷新了认领时间戳（%v → %v），TTL 将永不到期", first, ts)
+	}
+
+	highlightReapStaleClaims()
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("超过 TTL 的认领应被回收，stat err = %v", err)
+	}
+}
+
+// 磁盘告急必须停止认领：宁可少一个高光，也不能把录制盘写死。
+func TestHighlightClaimYieldsUnderDiskPressure(t *testing.T) {
+	stubTightDisk(t)
+	root := t.TempDir()
+	day := filepath.Join(root, "2026-10-21")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetHighlightState(t.TempDir())
+	defer swapHighlightTargetDirs([]string{filepath.ToSlash(root)})()
+
+	src := filepath.Join(day, "a_002.mp4")
+	writeSizedFile(t, src, 2<<20)
+
+	if !highlightClaim(src) {
+		t.Fatal("磁盘告急时应放行删除（保录制优先）")
+	}
+	if _, ok := highlightClaimed.Load(src); ok {
+		t.Fatal("磁盘告急时不应登记认领")
+	}
+}
+
+// 磁盘告急时认领有效期缩短到 10 分钟，尽快把空间还给录制。
+func TestHighlightReapUsesShortTTLUnderPressure(t *testing.T) {
+	stubTightDisk(t)
+	root := t.TempDir()
+	day := filepath.Join(root, "2026-10-21")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetHighlightState(t.TempDir())
+
+	src := filepath.Join(day, "a_003.mp4")
+	writeSizedFile(t, src, 2<<20)
+	highlightClaimed.Store(src, time.Now().Add(-20*time.Minute))
+
+	highlightReapStaleClaims()
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Fatalf("告急时应按 10 分钟 TTL 回收，stat err = %v", err)
+	}
+}
+
+// 累计失败到硬上限即定论：兜住 Rounds 涨不上去的异常路径。
+// 线上坏片的 attempts 涨到 306、rounds 仍是 0，于是永远不算定论、源片永不释放。
+func TestHighlightConcludedByTotalAttempts(t *testing.T) {
+	resetHighlightState(t.TempDir())
+	src := "D:/downloads/抖音直播/主播A/2026-10-21/a_004.mp4"
+	highlightStateSet(src, highlightEntry{
+		Err:        "boom",
+		Attempts:   maxHighlightAttempts,
+		Rounds:     0,
+		Total:      maxHighlightTotalAttempts,
+		AnalyzedAt: time.Now().Format("2006-01-02 15:04:05"),
+	})
+	e, _ := highlightStateGet(src)
+	if !highlightConcluded(e) {
+		t.Fatalf("累计失败 %d 次应为定论: %+v", e.Total, e)
+	}
+	if highlightCanRetry(src) {
+		t.Fatal("累计失败到硬上限不应再重试")
+	}
+}
+
+// 文件本身损坏（moov 缺失）必须一次判死，不能耗到硬上限。
+func TestHighlightPermanentFailureConcludesImmediately(t *testing.T) {
+	resetHighlightState(t.TempDir())
+	src := "D:/downloads/抖音直播/主播A/2026-10-21/a_005.mp4"
+	highlightLogFailure("分析", "a_005.mp4", src,
+		errors.New("[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] moov atom not found / a.mp4: Invalid data found"))
+
+	e, _ := highlightStateGet(src)
+	if !highlightConcluded(e) {
+		t.Fatalf("损坏文件应立刻定论: %+v", e)
+	}
+	if highlightCanRetry(src) {
+		t.Fatal("损坏文件不应再重试")
+	}
+	if e.Rounds != maxHighlightRetryRounds {
+		t.Fatalf("应把轮数推到上限，实际 %d", e.Rounds)
 	}
 }
 
@@ -454,7 +614,8 @@ func TestFindStableClipsOldestFirst(t *testing.T) {
 
 // 失败不应是一次性死判：切片可能只是撞上了转换进程在读同一个文件、
 // 或磁盘 IO 抖动，重试就能过。线上就有一个完全正常的切片因一次这样的失败被永久跳过。
-func TestHighlightFailureRetriesThenGivesUp(t *testing.T) {
+// 单轮内失败达上限后进入冷却期（不再立即重试），期满由 highlightMaybeRevive 复活。
+func TestHighlightFailureRetriesThenCooldown(t *testing.T) {
 	resetHighlightState(t.TempDir())
 	src := filepath.Join(t.TempDir(), "2026-09-22", "a_001.mp4")
 	if err := os.MkdirAll(filepath.Dir(src), 0o755); err != nil {
@@ -630,7 +791,6 @@ func TestHighlightSweepRootsKeepsFilesNewerThanCutoff(t *testing.T) {
 	}
 }
 
-
 // highlightOptions 对 ExitRatio 的契约：0=关（默认），(0,1) 透传，非法不透传。
 // 这是 T2 的「pass-through」验收；回落语义在 config 层另有测试。
 func TestHighlightOptionsExitRatio(t *testing.T) {
@@ -648,5 +808,265 @@ func TestHighlightOptionsExitRatio(t *testing.T) {
 	o = highlightOptions(b)
 	if o.ExitRatio != 0 {
 		t.Fatalf("非法值不应透传, got %v", o.ExitRatio)
+	}
+}
+
+// TS→MP4 只换封装、内容没变，状态必须认同一份录像。
+//
+// 按完整路径记状态时，同一份切片要分析两遍（线上状态文件 5,861 条里有 839 组
+// 就是这样成双的），而单片实测 27–57 分钟 —— 等于把产能白烧一半。
+func TestHighlightStateKeySharesTsAndMp4(t *testing.T) {
+	dir := t.TempDir()
+	resetHighlightState(dir)
+	day := filepath.Join(dir, "2026-11-08")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ts := filepath.Join(day, "主播_001.ts")
+	mp4 := filepath.Join(day, "主播_001.mp4")
+	if highlightStateKey(ts) != highlightStateKey(mp4) {
+		t.Fatalf(".ts 与 .mp4 必须归一到同一状态键: %q vs %q", highlightStateKey(ts), highlightStateKey(mp4))
+	}
+
+	highlightStateSet(ts, highlightEntry{Segments: 2, Output: "主播_001_highlight.mp4"})
+	e, ok := highlightStateGet(mp4)
+	if !ok || e.Output != "主播_001_highlight.mp4" {
+		t.Fatalf("用 .mp4 路径应当读到 .ts 写下的结论，避免重跑: %+v ok=%v", e, ok)
+	}
+	if _, ok := highlightStateGet(filepath.Join(day, "主播_002.mp4")); ok {
+		t.Fatal("别的切片不该命中同一条状态")
+	}
+
+	// 落盘也只能有一条：否则今日统计会把一份录像计成两份
+	raw, err := os.ReadFile(filepath.Join(dir, highlightStatusName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk map[string]highlightEntry
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if len(onDisk) != 1 {
+		t.Fatalf("状态文件应只留 1 条，实际 %d 条: %v", len(onDisk), onDisk)
+	}
+}
+
+// 旧状态文件里成双的历史条目在载入时折叠；折叠必须留下更值钱的那条 ——
+// 「已产出」被一次半途失败盖掉，就会让已经拿到的高光重跑一遍。
+func TestHighlightStateLoadCollapsesTsAndMp4(t *testing.T) {
+	dir := t.TempDir()
+	produced := filepath.ToSlash(filepath.Join(dir, "2026-11-08", "a_001.mp4"))
+	shell := filepath.ToSlash(filepath.Join(dir, "2026-11-08", "a_001.ts"))
+	file := map[string]highlightEntry{
+		// 产出更早，但更强：必须胜出
+		produced: {AnalyzedAt: "2026-11-08 01:00:00", Segments: 3, Output: "a_001_highlight.mp4"},
+		shell:    {AnalyzedAt: "2026-11-08 03:00:00", Err: "抽取第 1 段失败: exit status 1", Attempts: 1, Total: 1},
+	}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, highlightStatusName), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resetHighlightState(dir)
+
+	e, ok := highlightStateGet(shell)
+	if !ok || e.Output != "a_001_highlight.mp4" {
+		t.Fatalf("折叠后应保留已产出的结论: %+v ok=%v", e, ok)
+	}
+	if !highlightConcluded(e) {
+		t.Fatal("折叠后的条目必须是定论，否则会被重新投递")
+	}
+	e2, _ := highlightStateGet(produced)
+	if e2.Output != e.Output {
+		t.Fatalf("两个路径必须拿到同一条: %+v vs %+v", e, e2)
+	}
+}
+
+// findStableClips 不该再收转换残壳：同名 .mp4 已在，内容会在 .mp4 上分析。
+func TestFindStableClipsSkipsConvertedShell(t *testing.T) {
+	root := t.TempDir()
+	day := filepath.Join(root, "2026-11-08")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Minute)
+	shell := filepath.Join(day, "a_001.ts")
+	twin := filepath.Join(day, "a_001.mp4")
+	plain := filepath.Join(day, "a_002.ts")
+	// mtime 刻意错开：findStableClips 按 mtime 正序返回，相同时间戳会让断言偶发翻车
+	for f, ts := range map[string]time.Time{shell: old, twin: old.Add(-2 * time.Minute), plain: old.Add(-time.Minute)} {
+		writeSizedFile(t, f, 2<<20)
+		if err := os.Chtimes(f, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := findStableClips(root)
+	for _, p := range got {
+		if p == shell {
+			t.Fatalf("已有同名 .mp4 的 .ts 是转换残壳，不该再分析: %v", got)
+		}
+	}
+	if len(got) != 2 || got[0] != twin || got[1] != plain {
+		t.Fatalf("应返回 %s 与 %s，实际 %v", twin, plain, got)
+	}
+}
+
+// 认领侧的同一判据：没人读的残壳直接放行删除（否则它会堆到兜底清理才回收）；
+// 正有 worker 在读时不能抽走，并要登记认领，让分析结束时把它删掉。
+func TestHighlightClaimReleasesConvertedShell(t *testing.T) {
+	dir := t.TempDir()
+	day := filepath.Join(dir, "2026-11-08")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shell := filepath.Join(day, "a_001.ts")
+	writeSizedFile(t, shell, 2<<20)
+	writeSizedFile(t, filepath.Join(day, "a_001.mp4"), 2<<20)
+
+	restore := swapHighlightTargetDirs([]string{filepath.ToSlash(day)})
+	defer restore()
+
+	if !highlightClaim(shell) {
+		t.Fatal("转换残壳没有被分析，应当放行删除")
+	}
+	if _, ok := highlightClaimed.Load(shell); ok {
+		t.Fatal("放行删除的文件不该登记认领")
+	}
+
+	highlightInFlight.Store(highlightStateKey(shell), true)
+	defer highlightInFlight.Delete(highlightStateKey(shell))
+	defer highlightClaimed.Delete(shell)
+	if highlightClaim(shell) {
+		t.Fatal("worker 正在解这个 .ts，不能抽走文件")
+	}
+	if _, ok := highlightClaimed.Load(shell); !ok {
+		t.Fatal("拦下来就必须登记认领，供分析结束时清理")
+	}
+
+	// 飞行标记是「内容级」的：.ts 在分析中，它的 .mp4 孪生也必须算忙，
+	// 否则两个 worker 会解同一份录像并写同一个 _highlight 产物（一边上传一边被覆写）。
+	twin := filepath.Join(day, "a_001.mp4")
+	if !mapKeyExists(&highlightInFlight, highlightStateKey(twin)) {
+		t.Fatal(".mp4 应当命中同一份内容的飞行标记")
+	}
+}
+
+// 「只传高光」跳上传的完整判据。核心取舍：原片不进上传管线 = 没有第二个删源的人，
+// 所以只有高光真的接手（或已出定论）才敢跳；否则必须照常上传，让「上传成功即删源」
+// 把空间收回去（线上单个主播曾因这种断头责任链堆到 14GB）。
+func TestShouldSkipUploadOnlyWhenHighlightTakesOver(t *testing.T) {
+	root := t.TempDir()
+	anchor := filepath.Join(root, "主播A")
+	day := filepath.Join(anchor, "2026-11-08")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	resetHighlightState(t.TempDir())
+	prefixes := []string{anchor}
+	clip := filepath.Join(day, "a_001.ts")
+	writeSizedFile(t, clip, 2<<20)
+	defer highlightClaimed.Delete(clip)
+
+	// 1) 高光未在该目录生效（三态算下来没有目标）→ 不跳，照常上传
+	stubAmpleDisk(t)
+	func() {
+		defer swapHighlightTargetDirs(nil)()
+		if shouldSkipUploadWith(clip, prefixes) {
+			t.Fatal("高光没在跑时不该跳过上传，否则原片无人处理")
+		}
+	}()
+
+	// 2) 高光当场认领 → 跳过上传，且认领已登记（受 TTL 与 dispose 约束）
+	defer swapHighlightTargetDirs([]string{filepath.ToSlash(anchor)})()
+	if !shouldSkipUploadWith(clip, prefixes) {
+		t.Fatal("高光已接手原片，应当跳过上传")
+	}
+	if _, ok := highlightClaimed.Load(clip); !ok {
+		t.Fatal("跳过上传必须同时登记认领，否则原片没人删")
+	}
+
+	// 3) 磁盘告急（认领被拒）→ 退回照常上传，优先保录制
+	stubTightDisk(t)
+	if shouldSkipUploadWith(clip, prefixes) {
+		t.Fatal("磁盘告急时不该跳过上传，必须让 pipeline 删源腾空间")
+	}
+	stubAmpleDisk(t)
+
+	// 4) 已有定论（已出高光）→ 跳过上传，等高光清理；此时不再依赖认领
+	done := filepath.Join(day, "a_002.ts")
+	writeSizedFile(t, done, 2<<20)
+	highlightStateSet(done, highlightEntry{Segments: 2, Output: "a_002_highlight.mp4"})
+	if !shouldSkipUploadWith(done, prefixes) {
+		t.Fatal("已出高光的原片不该再上传一遍")
+	}
+
+	// 5) 高光产物本身必须照常上传（否则「只传高光」永远传不出东西）
+	prod := filepath.Join(day, "高光", "a_001_highlight.mp4")
+	if err := os.MkdirAll(filepath.Dir(prod), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSizedFile(t, prod, 2<<20)
+	if shouldSkipUploadWith(prod, prefixes) {
+		t.Fatal("高光产物必须照常上传")
+	}
+}
+
+// 回归：状态键归一为「去扩展名的切片标识」后，「最近判定」给出的片名不带后缀，
+// 缩略图按名找源片必须补试 .ts / .mp4，否则全部 404。
+// 同时缓存要先于源片存在性：认领片分析完就删，等它出现在「最近判定」里时源片已经不在，
+// 分析期间抽过的图只能从缓存取。
+func TestHighlightFindSource(t *testing.T) {
+	root := t.TempDir() // 主播目录
+	day := filepath.Join(root, "2026-11-08")
+	if err := os.MkdirAll(filepath.Join(day, "Screenshots"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 测试里的缓存路径按源片文件名（含扩展名）区分，与线上的 sha1(路径) 等价
+	cache := t.TempDir()
+	thumbOf := func(src string) string { return filepath.Join(cache, filepath.Base(src)+".jpg") }
+	dirs := []string{filepath.ToSlash(root)}
+
+	mp4 := filepath.Join(day, "a_001.mp4")
+	writeSizedFile(t, mp4, 2<<20)
+	ts := filepath.Join(day, "b_002.ts")
+	writeSizedFile(t, ts, 2<<20)
+
+	// 「最近判定」的片名取自状态键（无扩展名）→ 仍能定位到盘上的源片
+	done := highlightRecentDone(map[string]highlightEntry{
+		strings.TrimSuffix(mp4, ".mp4"): {AnalyzedAt: "2026-11-08 12:00:00", Output: "a_001_highlight.mp4"},
+	}, 6)
+	if len(done) != 1 || filepath.Ext(done[0].Clip) != "" {
+		t.Fatalf("最近判定应给出 1 条不带扩展名的片名，实际 %+v", done)
+	}
+	if src, thumb := highlightFindSource(done[0].Clip, dirs, thumbOf); src != mp4 || thumb != "" {
+		t.Fatalf("无扩展名应补试 .mp4 命中源片，实际 src=%q thumb=%q", src, thumb)
+	}
+	if src, _ := highlightFindSource("b_002", dirs, thumbOf); src != ts {
+		t.Fatalf("无扩展名应补试 .ts 命中源片，实际 src=%q", src)
+	}
+	if src, _ := highlightFindSource("a_001.mp4", dirs, thumbOf); src != mp4 {
+		t.Fatalf("带扩展名应精确命中，实际 src=%q", src)
+	}
+	if src, thumb := highlightFindSource("a_009", dirs, thumbOf); src != "" || thumb != "" {
+		t.Fatalf("不存在的片不应命中，实际 src=%q thumb=%q", src, thumb)
+	}
+	if src, _ := highlightFindSource("Screenshots", dirs, thumbOf); src != "" {
+		t.Fatalf("同名目录不是源片，实际 src=%q", src)
+	}
+
+	// 缓存先于源片存在性：源片还在时直接用它已缓存的图；源片被清理后仍要能出图
+	cached := thumbOf(mp4)
+	writeSizedFile(t, cached, 4<<10)
+	if src, thumb := highlightFindSource("a_001", dirs, thumbOf); src != mp4 || thumb != cached {
+		t.Fatalf("源片还在时应返回它已缓存的缩略图，实际 src=%q thumb=%q", src, thumb)
+	}
+	if err := os.Remove(mp4); err != nil {
+		t.Fatal(err)
+	}
+	if src, thumb := highlightFindSource("a_001", dirs, thumbOf); src != mp4 || thumb != cached {
+		t.Fatalf("源片已删时应命中缓存（历史快照），实际 src=%q thumb=%q", src, thumb)
 	}
 }

@@ -2,6 +2,7 @@ package recorder
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"math/rand"
 	"strings"
@@ -12,10 +13,12 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 	platformName := p.GetPlatformName()
 	key := platformName + "_" + roomID
 
-	if _, exists := builtinActiveTasks.Load(key); exists {
+	// 原子占位：Load 后再 Store 的写法在并发 add/resume 下会同时放行两个协程，
+	// 两者往 builtinCancels 写同一个 key；旧协程收尾时无条件 Delete，
+	// 会把新协程的 cancel 句柄删掉（停止录制失效 + 同一房间双路 ffmpeg）。
+	if _, loaded := builtinActiveTasks.LoadOrStore(key, true); loaded {
 		return
 	}
-	builtinActiveTasks.Store(key, true)
 
 	go func() {
 		builtinTaskStates.Store(key, "running")
@@ -28,6 +31,16 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 		cappedThisLive := false
 
 		for {
+			// 进程停机：直接退出监控协程，不再重开录制。
+			// 必须放在 state 检查之前且必须真的退出——否则 RecordStream 收尾返回后
+			// 循环会立刻用新 ctx 重开录制，停机会变成"反复重开"。
+			if builtinShuttingDown.Load() {
+				log.Printf("🛑 [停机] 已停止监控 %s 房间: %s", platformName, roomID)
+				builtinActiveTasks.Delete(key)
+				clearBuiltinDebounce(key)
+				return
+			}
+
 			state, _ := builtinTaskStates.Load(key)
 
 			if state == "deleted" {
@@ -35,6 +48,8 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 				builtinStatusMap.Delete(key)
 				builtinActiveTasks.Delete(key)
 				clearBuiltinDebounce(key)
+				resetSessionRuntimeMetrics(key)
+				clearLastError(key)
 				return
 			}
 
@@ -65,9 +80,11 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 			if outsideWindow {
 				updateBuiltinStatus(platformName, roomID, "", "", q, "非录制时段")
 			} else {
-				url, name, avatar, err = p.GetStreamURL(roomID, q)
-				// 上报解析结果供 Cookie 健康被动检测：err 计入平台连续错误
-				recordCookieProbeOutcome(platformName, err != nil)
+				url, name, avatar, err = p.GetStreamURL(ctx, roomID, q)
+				// 上下文主动取消（暂停/删除/停机/立即探测）不算平台接口错误
+				if err == nil || ctx.Err() == nil {
+					recordCookieProbeOutcome(platformName, err != nil)
+				}
 
 				if name != "" && name != roomID && !strings.Contains(name, "未命名") {
 					if custom, ok := builtinCustomNames.Load(key); !ok || custom.(string) != name {
@@ -93,6 +110,14 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 				case <-t.C:
 				}
 			} else if err != nil {
+				if ctx.Err() != nil {
+					// 主动取消：直接进入下一轮检查最新状态（停机/暂停/重载/立即探测）
+					clearConfigRestart(key)
+					builtinCancels.Delete(key)
+					cancel()
+					continue
+				}
+				setLastError(key, err.Error())
 				log.Printf("⚠️ [检测出错] %s %s: %v", platformName, roomID, err)
 				updateBuiltinStatus(platformName, roomID, name, avatar, q, "检测异常等待中")
 
@@ -107,6 +132,7 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 				case <-t.C:
 				}
 			} else if url != "" {
+				clearLastError(key)
 				// 录制中通过 set_flags 改画质/水印会打配置重开标记并取消会话：
 				// 处于「已录满上限」轮询时同样要放行，否则新配置永远不会生效
 				if cappedThisLive && clearConfigRestart(key) {
@@ -134,6 +160,46 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 					continue
 				}
 
+				// 标题关键词黑名单过滤：命中全局或单主播过滤词时跳过拉流，标题恢复后自动开录
+				if title := getLiveTitle(key); title != "" {
+					if kw, blocked := matchBlockedTitle(title, cfgSnap.TitleBlockKeywords, taskFlags.TitleBlock); blocked {
+						setLastError(key, fmt.Sprintf("标题命中过滤词「%s」: %s", kw, title))
+						updateBuiltinStatus(platformName, roomID, name, avatar, q, "标题已过滤")
+						sleepDur := Config().CheckInterval
+						if sleepDur < 10 {
+							sleepDur = 10
+						}
+						t := time.NewTimer(time.Duration(sleepDur) * time.Second)
+						select {
+						case <-ctx.Done():
+							t.Stop()
+						case <-t.C:
+						}
+						builtinCancels.Delete(key)
+						cancel()
+						continue
+					}
+				}
+
+				// 磁盘硬红线保护：全部录制目录均低于 1GB 时暂缓开录，避免反复秒退死循环
+				if taskFlags.Record && IsAllStorageCriticallyFull() {
+					setLastError(key, "所有录制目录剩余空间均低于 1GB 硬红线")
+					updateBuiltinStatus(platformName, roomID, name, avatar, q, "磁盘空间不足")
+					sleepDur := Config().CheckInterval
+					if sleepDur < 10 {
+						sleepDur = 10
+					}
+					t := time.NewTimer(time.Duration(sleepDur) * time.Second)
+					select {
+					case <-ctx.Done():
+						t.Stop()
+					case <-t.C:
+					}
+					builtinCancels.Delete(key)
+					cancel()
+					continue
+				}
+
 				// 单主播切片时长覆盖优先，否则跟随全局「自动分片时长」。
 				// 切片由 ffmpeg 原生完成：同进程内按时间切文件，录制不中断、不丢帧。
 				segTime := taskFlags.SegmentTime
@@ -146,10 +212,34 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 					log.Printf("⏹️ [时长上限] %s %s 已录满单场上限（%d 分钟），本场停止续录，主播下播后自动恢复", platformName, name, taskFlags.MaxDuration)
 				}
 
-				// 配置热重载（如视频水印开关切换）导致的中断：立即按新配置重开，
+				// 配置热重载（如视频水印开关切换、手动切段）导致的中断：立即按新配置重开，
 				// 不走 30 秒断流退避，也不触发下播通知。
 				if clearConfigRestart(key) {
 					log.Printf("🔄 [配置重载] %s %s 已按新配置立即重启录制", platformName, name)
+					builtinCancels.Delete(key)
+					cancel()
+					continue
+				}
+
+				// 花屏重录：会话因检测到色度丢失被主动打断，立即重新拉流。
+				if clearFlawRestart(key) {
+					log.Printf("🔄 [花屏重录] %s %s 已重新拉流（本场第 %d 次自动重录）", platformName, name, flawCount(key))
+					builtinCancels.Delete(key)
+					cancel()
+					continue
+				}
+
+				// 假死流重连：看门狗发现连续零写入，立即重新拉流。
+				if clearStallRestart(key) {
+					log.Printf("🔄 [假死重连] %s %s 已重新拉流（本场第 %d 次假死恢复）", platformName, name, stallCount(key))
+					builtinCancels.Delete(key)
+					cancel()
+					continue
+				}
+
+				// 录制中途切换备选存储目录：立即无退避重开，落盘到新根目录。
+				if clearDiskSwitchRestart(key) {
+					log.Printf("💾 [切换存储] %s %s 已切段完成，正在切换至空闲存储目录续录", platformName, name)
 					builtinCancels.Delete(key)
 					cancel()
 					continue
@@ -171,6 +261,7 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 						case <-t.C:
 						}
 					} else {
+						incReconnectCount(key)
 						// 断流后退避：避免 CDN 抖动时 15s 紧循环重拉把 CPU 打满。
 						// Twitch 广告插入/CDN 轮换会频繁触发流 EOF，用短冷却快速重连减少内容丢失
 						backoff := 30 * time.Second
@@ -189,8 +280,10 @@ func wrapperStartMonitorIfNotRunning(p BuiltinPlatform, roomID string) {
 					}
 				}
 			} else {
-				// 探测明确离线（未开播/已下播）：解除本场录满标记，下次开播恢复正常录制
+				// 探测明确离线（未开播/已下播）：解除本场录满标记与会话计数，下次开播从零开始
 				cappedThisLive = false
+				resetSessionRuntimeMetrics(key)
+				clearLastError(key)
 
 				// 这里曾经先写一次「监控中」再写「未开播等待中」（相隔 0.1~0.3ms），
 				// 两次调用的 name/avatar/quality 参数完全一致，纯属冗余。它唯一的效果

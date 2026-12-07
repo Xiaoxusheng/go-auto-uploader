@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -32,21 +33,39 @@ const (
 	twitchUserAgent     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
-// twitchHTTPClient 独立 HTTP 客户端：遵守标准代理环境变量（HTTPS_PROXY 等），
-// 便于国内部署经代理访问 Twitch；不影响其它平台的直连请求。
-var twitchHTTPClient = &http.Client{
+// overseasHTTPClient 海外平台（Twitch / SOOP）共用 HTTP 客户端：
+// 优先使用控制台配置的 builtin.overseas_proxy，留空时自动回退进程环境变量（HTTPS_PROXY 等），
+// 修改配置即时生效且不影响国内平台直连与 OpenList 上传。
+var overseasHTTPClient = &http.Client{
 	Timeout: 30 * time.Second,
 	Transport: &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if raw := overseasProxyURL(); raw != "" {
+				return url.Parse(raw)
+			}
+			return http.ProxyFromEnvironment(req)
+		},
 		MaxIdleConns:        50,
 		MaxIdleConnsPerHost: 10,
 		IdleConnTimeout:     90 * time.Second,
 	},
 }
 
+// overseasProxyURL 返回生效的海外平台代理地址：配置项 builtin.overseas_proxy 优先，
+// 留空时回退环境变量（HTTPS_PROXY / ALL_PROXY）。
+func overseasProxyURL() string {
+	if p := strings.TrimSpace(Config().OverseasProxy); p != "" {
+		return p
+	}
+	return twitchProxyFromEnv()
+}
+
 // GetStreamURL 解析 Twitch 频道：GQL 查开播状态 → 持久化查询拿播放凭证 →
 // usher 签发主 m3u8 → 按带宽挑 h264 分档。未开播返回空 url 且 err 为 nil。
-func (t *TwitchBuiltinPlatform) GetStreamURL(roomID string, quality string) (string, string, string, error) {
+func (t *TwitchBuiltinPlatform) GetStreamURL(ctx context.Context, roomID string, quality string) (string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	login := strings.ToLower(strings.TrimSpace(roomID))
 	if login == "" {
 		return "", "", "", fmt.Errorf("Twitch 频道名为空")
@@ -57,7 +76,7 @@ func (t *TwitchBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 		login = strings.ToLower(parts[len(parts)-1])
 	}
 
-	meta, err := t.fetchStreamMeta(login)
+	meta, err := t.fetchStreamMeta(ctx, login)
 	if err != nil {
 		return "", login, "", err
 	}
@@ -73,13 +92,16 @@ func (t *TwitchBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 	if meta.Data.User.Stream == nil || meta.Data.User.Stream.Type != "live" {
 		return "", anchorName, avatar, nil
 	}
+	if title := strings.TrimSpace(meta.Data.User.Stream.Title); title != "" {
+		setLiveTitle("Twitch_"+roomID, title)
+	}
 
-	token, sig, err := t.fetchPlaybackToken(login)
+	token, sig, err := t.fetchPlaybackToken(ctx, login)
 	if err != nil {
 		return "", anchorName, avatar, err
 	}
 
-	master, err := t.fetchMasterPlaylist(login, token, sig)
+	master, err := t.fetchMasterPlaylist(ctx, login, token, sig)
 	if err != nil {
 		return "", anchorName, avatar, err
 	}
@@ -127,25 +149,25 @@ type twitchPlaybackToken struct {
 
 // twitchGQLPost 发送 GQL 请求；配置了登录态时附带 OAuth Authorization，
 // 登录态失效（401）时自动降级匿名重试，公开频道不因过期 Token 中断监控
-func (t *TwitchBuiltinPlatform) twitchGQLPost(payload interface{}) ([]byte, error) {
+func (t *TwitchBuiltinPlatform) twitchGQLPost(ctx context.Context, payload interface{}) ([]byte, error) {
 	auth := twitchAuthToken()
-	body, err := t.gqlRequest(payload, auth)
+	body, err := t.gqlRequest(ctx, payload, auth)
 	if err == nil {
 		return body, nil
 	}
 	if auth != "" && strings.Contains(err.Error(), "GQL HTTP 401") {
-		return t.gqlRequest(payload, "")
+		return t.gqlRequest(ctx, payload, "")
 	}
 	return nil, err
 }
 
 // gqlRequest 按给定登录态发送一次 GQL 请求
-func (t *TwitchBuiltinPlatform) gqlRequest(payload interface{}, authToken string) ([]byte, error) {
+func (t *TwitchBuiltinPlatform) gqlRequest(ctx context.Context, payload interface{}, authToken string) ([]byte, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest("POST", twitchGQLEndpoint, strings.NewReader(string(raw)))
+	req, err := http.NewRequestWithContext(ctx, "POST", twitchGQLEndpoint, strings.NewReader(string(raw)))
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +179,7 @@ func (t *TwitchBuiltinPlatform) gqlRequest(payload interface{}, authToken string
 		req.Header.Set("Authorization", "OAuth "+authToken)
 	}
 
-	resp, err := twitchHTTPClient.Do(req)
+	resp, err := overseasHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -187,12 +209,12 @@ func twitchDebugEnabled() bool {
 }
 
 // fetchStreamMeta 原生 query 查频道与直播状态（匿名可用）
-func (t *TwitchBuiltinPlatform) fetchStreamMeta(login string) (*twitchStreamMeta, error) {
+func (t *TwitchBuiltinPlatform) fetchStreamMeta(ctx context.Context, login string) (*twitchStreamMeta, error) {
 	payload := map[string]interface{}{
 		"query":     `query($login:String!){user(login:$login){login displayName profileImageURL(width:300) stream{id type title viewersCount}}}`,
 		"variables": map[string]interface{}{"login": login},
 	}
-	body, err := t.twitchGQLPost(payload)
+	body, err := t.twitchGQLPost(ctx, payload)
 	if err != nil {
 		return nil, fmt.Errorf("查询频道状态失败: %w", err)
 	}
@@ -205,7 +227,7 @@ func (t *TwitchBuiltinPlatform) fetchStreamMeta(login string) (*twitchStreamMeta
 }
 
 // fetchPlaybackToken 持久化查询申请播放签名凭证
-func (t *TwitchBuiltinPlatform) fetchPlaybackToken(login string) (string, string, error) {
+func (t *TwitchBuiltinPlatform) fetchPlaybackToken(ctx context.Context, login string) (string, string, error) {
 	payload := []map[string]interface{}{{
 		"operationName": "PlaybackAccessToken",
 		"variables": map[string]interface{}{
@@ -223,7 +245,7 @@ func (t *TwitchBuiltinPlatform) fetchPlaybackToken(login string) (string, string
 			},
 		},
 	}}
-	body, err := t.twitchGQLPost(payload)
+	body, err := t.twitchGQLPost(ctx, payload)
 	if err != nil {
 		return "", "", fmt.Errorf("申请播放凭证失败: %w", err)
 	}
@@ -251,7 +273,7 @@ func (t *TwitchBuiltinPlatform) fetchPlaybackToken(login string) (string, string
 }
 
 // fetchMasterPlaylist 请求 usher 签发主 m3u8；404 视为已下播
-func (t *TwitchBuiltinPlatform) fetchMasterPlaylist(login, token, sig string) (string, error) {
+func (t *TwitchBuiltinPlatform) fetchMasterPlaylist(ctx context.Context, login, token, sig string) (string, error) {
 	params := url.Values{}
 	params.Set("sig", sig)
 	params.Set("token", token)
@@ -266,14 +288,14 @@ func (t *TwitchBuiltinPlatform) fetchMasterPlaylist(login, token, sig string) (s
 	params.Set("play_session_id", twitchSessionID())
 	params.Set("cluster", "edge")
 
-	req, err := http.NewRequest("GET", fmt.Sprintf(twitchUsherEndpoint, url.PathEscape(login))+"?"+params.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf(twitchUsherEndpoint, url.PathEscape(login))+"?"+params.Encode(), nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", twitchUserAgent)
 	req.Header.Set("Referer", "https://player.twitch.tv/")
 
-	resp, err := twitchHTTPClient.Do(req)
+	resp, err := overseasHTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}

@@ -96,13 +96,25 @@ func ScoreDetail(s *Series, o Options) (zm, za, total []float64) {
 	zm = robustZ(s.Motion[:n], o.SmoothWindow)
 	za = robustZ(s.Audio[:n], o.SmoothWindow)
 
-	sum := o.MotionWeight + o.AudioWeight
+	useDanmaku := o.DanmakuWeight > 0 && len(s.Danmaku) >= n
+	var zd []float64
+	dw := 0.0
+	if useDanmaku {
+		zd = robustZ(s.Danmaku[:n], o.SmoothWindow)
+		dw = o.DanmakuWeight
+	}
+
+	sum := o.MotionWeight + o.AudioWeight + dw
 	if sum <= 0 {
 		sum = 1
 	}
 	total = make([]float64, n)
 	for i := range total {
-		total[i] = (zm[i]*o.MotionWeight + za[i]*o.AudioWeight) / sum
+		v := zm[i]*o.MotionWeight + za[i]*o.AudioWeight
+		if useDanmaku {
+			v += zd[i] * dw
+		}
+		total[i] = v / sum
 	}
 	return zm, za, total
 }

@@ -187,7 +187,7 @@ func probeTwitchCookie() {
 		return
 	}
 	req.Header.Set("Authorization", "OAuth "+token)
-	resp, err := builtinHealthHTTP.Do(req)
+	resp, err := overseasHTTPClient.Do(req)
 	if err != nil {
 		setCookieHealth("Twitch", "unknown", "探活请求失败: "+err.Error())
 		return
@@ -200,6 +200,49 @@ func probeTwitchCookie() {
 		setCookieHealth("Twitch", "invalid", "Twitch 返回 401，OAuth Token 已失效")
 	} else {
 		setCookieHealth("Twitch", "unknown", fmt.Sprintf("探活响应异常: HTTP %d", resp.StatusCode))
+	}
+}
+
+// onCookiesUpdated 在控制台更新 Cookie 后立即重置对应平台的错误计数，
+// 清空被删除平台的历史告警，并对 B 站 / Twitch 异步触发一次即时探活。
+func onCookiesUpdated(prev, next BuiltinCookieConfig) {
+	pairs := []struct {
+		platform string
+		oldVal   string
+		newVal   string
+	}{
+		{"Douyin", prev.Douyin, next.Douyin},
+		{"Kuaishou", prev.Kuaishou, next.Kuaishou},
+		{"Soop", prev.Soop, next.Soop},
+		{"Bilibili", prev.Bilibili, next.Bilibili},
+		{"Twitch", prev.Twitch, next.Twitch},
+	}
+	for _, p := range pairs {
+		if strings.TrimSpace(p.oldVal) == strings.TrimSpace(p.newVal) {
+			continue
+		}
+		if any, ok := builtinCookieProbes.Load(p.platform); ok {
+			st := any.(*cookieProbeState)
+			st.mu.Lock()
+			st.consecutiveErrors = 0
+			st.mu.Unlock()
+		}
+		if strings.TrimSpace(p.newVal) == "" {
+			builtinCookieHealth.Delete(p.platform)
+			continue
+		}
+		builtinCookieHealth.Store(p.platform, CookieHealth{
+			Platform:  p.platform,
+			State:     "unknown",
+			Reason:    "Cookie 已更新，等待校验",
+			CheckedAt: time.Now().Format("2006-01-02 15:04:05"),
+		})
+		switch p.platform {
+		case "Bilibili":
+			go probeBilibiliCookie()
+		case "Twitch":
+			go probeTwitchCookie()
+		}
 	}
 }
 

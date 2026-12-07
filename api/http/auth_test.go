@@ -245,7 +245,7 @@ func TestProxyImageSSRFGuard(t *testing.T) {
 		url  string
 	}{
 		{"file协议", "file:///etc/passwd"},
-		{"无协议裸地址", "192.168.5.10"},
+		{"无协议裸地址", "198.51.100.10"},
 		{"gopher协议", "gopher://127.0.0.1:6379/_INFO"},
 	}
 	for _, tc := range cases {

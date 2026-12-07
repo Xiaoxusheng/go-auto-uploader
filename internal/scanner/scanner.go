@@ -23,6 +23,8 @@ type Options struct {
 	Dirs []string
 	// SkipFreshFor 该时长内修改过的文件视为仍在写入（录制中），不入候选。默认 2 分钟。
 	SkipFreshFor time.Duration
+	// SkipExtensions 需要跳过不入候选的扩展名列表（小写，如 ".xml"；用于未开弹幕上传时隔离本地弹幕）。
+	SkipExtensions []string
 	// IsQueued 若路径已在队列/处理中，仍计入目录统计但不产出 Candidate。
 	IsQueued func(path string) bool
 	// OnFile 每发现一个「非录制中、非 0 字节」的合法文件时回调（含已在队列的）。
@@ -81,11 +83,17 @@ func Scan(ctx context.Context, opts Options) Result {
 				}
 
 				lower := strings.ToLower(d.Name())
-				if strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".tmp") {
+				// .part/.tmp 为写盘/转码中间产物，.flaw 为花屏检测标记保留的坏分片，均不得进入上传链路
+				if strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".flaw") {
 					if opts.OnArtifact != nil {
 						opts.OnArtifact(path)
 					}
 					return nil
+				}
+				for _, ext := range opts.SkipExtensions {
+					if ext != "" && strings.HasSuffix(lower, strings.ToLower(ext)) {
+						return nil
+					}
 				}
 
 				info, err := d.Info()

@@ -16,12 +16,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"upload/internal/procutil"
 
 	"github.com/gorilla/websocket"
 
 	"upload/internal/app"
 	"upload/internal/auth"
 	"upload/internal/cryptox"
+	"upload/internal/fsutil"
 	"upload/internal/recorder"
 	"upload/internal/storage"
 )
@@ -168,9 +170,12 @@ func (s *Server) Register(mux *http.ServeMux) {
 		CtlRelogin: s.handleControlRelogin, CtlRescan: s.handleControlRescan,
 		CtlClearFail: s.handleControlClearFailQueue, CtlRetryFail: s.handleControlRetryFailQueue,
 		CtlClearSuccess: s.handleControlClearSuccessQueue,
-		DirsStatus:      s.handleDirsStatus, Config: s.handleConfig,
+		DirsStatus:      s.handleDirsStatus, Config: s.handleConfig, ConfigCheckRemotePath: s.handleCheckRemotePath,
 		Logs: s.handleLogs, LogsDownload: s.handleLogsDownload,
 		Streamers: s.handleStreamers, ActiveStreamers: s.handleActiveStreamers, Cookies: s.handleCookies,
+		HighlightLive: s.handleHighlightLive, HighlightThumb: s.handleHighlightThumb,
+		PoseTrainingSummary: s.handlePoseTrainingSummary, PoseTrainingClips: s.handlePoseTrainingClips, PoseTrainingThumb: s.handlePoseTrainingThumb,
+		PoseTrainingLive: s.handlePoseTrainingLive, PoseTrainingClip: s.handlePoseTrainingClip, PoseTrainingApplyBest: s.handlePoseTrainingApplyBest, PoseTrainingAutoApply: s.handlePoseTrainingAutoApply,
 		RecorderStatus: s.handleRecorderStatus, RecorderControl: s.handleRecorderControl, RecorderLogs: s.handleRecorderLogs,
 		WebSocket: s.handleWebSocket,
 		Vendor:    s.vendor,
@@ -272,12 +277,14 @@ func (s *Server) sendJSONError(w http.ResponseWriter, r *http.Request, statusCod
 	}
 	key, err := s.sessionKey(r)
 	if err != nil {
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"code":%d,"message":"%s"}`, statusCode, message)))
+		// 无法加密时退回明文 JSON：raw 已由 json.Marshal 正确转义。
+		// （原实现用 fmt.Sprintf 手拼，message 含引号/反斜杠时会产出非法 JSON。）
+		_, _ = w.Write(raw)
 		return
 	}
 	enc, err := encryptPayload(raw, key)
 	if err != nil {
-		_, _ = w.Write([]byte(fmt.Sprintf(`{"code":%d,"message":"%s"}`, statusCode, message)))
+		_, _ = w.Write(raw)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(cryptox.Envelope{Encrypted: enc})
@@ -285,49 +292,18 @@ func (s *Server) sendJSONError(w http.ResponseWriter, r *http.Request, statusCod
 
 // ---------- sys stats ----------
 
+// getDiskFreeSpaceStd 返回路径所在卷对当前用户可用的剩余空间（字节）。
+// 平台实现统一收敛到 internal/fsutil（windows: GetDiskFreeSpaceEx / 其他: statfs）。
 func getDiskFreeSpaceStd(pathStr string) int64 {
-	if pathStr == "" {
-		pathStr = "."
-	}
-	absPath, err := filepath.Abs(pathStr)
-	if err != nil {
-		absPath = pathStr
-	}
-	if runtime.GOOS == "windows" {
-		vol := filepath.VolumeName(absPath)
-		if vol == "" {
-			vol = "C:"
-		}
-		out, err := exec.Command("wmic", "logicaldisk", "where", fmt.Sprintf("DeviceID='%s'", vol), "get", "FreeSpace").Output()
-		if err == nil {
-			lines := strings.Split(string(out), "\n")
-			if len(lines) >= 2 {
-				if freeBytes, err := strconv.ParseInt(strings.TrimSpace(lines[1]), 10, 64); err == nil {
-					return freeBytes
-				}
-			}
-		}
-		return 0
-	}
-	out, err := exec.Command("df", "-k", absPath).Output()
-	if err == nil {
-		lines := strings.Split(string(out), "\n")
-		if len(lines) >= 2 {
-			fields := strings.Fields(lines[1])
-			if len(fields) >= 4 {
-				if freeKb, err := strconv.ParseInt(fields[3], 10, 64); err == nil {
-					return freeKb * 1024
-				}
-			}
-		}
-	}
-	return 0
+	return fsutil.FreeSpace(pathStr)
 }
 
 func getFFmpegMemoryStd() int64 {
 	var totalMem int64
 	if runtime.GOOS == "windows" {
-		out, err := exec.Command("tasklist", "/FI", "IMAGENAME eq ffmpeg.exe", "/FO", "CSV", "/NH").Output()
+		cmdTask := exec.Command("tasklist", "/FI", "IMAGENAME eq ffmpeg.exe", "/FO", "CSV", "/NH")
+		procutil.HideWindow(cmdTask)
+		out, err := cmdTask.Output()
 		if err != nil {
 			return 0
 		}
@@ -492,7 +468,8 @@ func (s *Server) buildStatusData() map[string]interface{} {
 		dyn = int64(cfg.ScanInterval)
 	}
 	dirs := make([]map[string]interface{}, 0)
-	for _, dir := range cfg.Dirs {
+	// 存储溢出护栏：备选落盘目录也展示存储卡（ScanRoots = cfg.Dirs + 备选目录）
+	for _, dir := range app.ScanRoots() {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
 			continue

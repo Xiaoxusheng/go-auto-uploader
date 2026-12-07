@@ -164,12 +164,12 @@ func TestParseAndRebuildSegmentTime(t *testing.T) {
 		in      string
 		segment int
 	}{
-		{"https://live.douyin.com/1,主播:甲", 0},                      // 缺省跟随全局
+		{"https://live.douyin.com/1,主播:甲", 0}, // 缺省跟随全局
 		{"https://live.douyin.com/1,切片:30", 30},
 		{"https://live.douyin.com/1,主播:乙,切片:60,画质:hd", 60},
-		{"https://live.douyin.com/1,切片:abc", 0},   // 非法忽略
-		{"https://live.douyin.com/1,切片:-5", 0},    // 负数忽略
-		{"https://live.douyin.com/1,切片:0", 0},     // 0 = 跟随全局
+		{"https://live.douyin.com/1,切片:abc", 0}, // 非法忽略
+		{"https://live.douyin.com/1,切片:-5", 0},  // 负数忽略
+		{"https://live.douyin.com/1,切片:0", 0},   // 0 = 跟随全局
 		{"#https://live.douyin.com/1,录屏:0,切片:120", 120},
 	}
 	for _, c := range cases {
@@ -286,5 +286,49 @@ func TestExtractRoomID(t *testing.T) {
 func TestIsLiveStatus(t *testing.T) {
 	if !IsLiveStatus("录制中") || !IsLiveStatus("截屏中") || IsLiveStatus("监控中") {
 		t.Fatal("live status")
+	}
+}
+
+func TestParseAndRebuildTitleBlockAndDanmaku(t *testing.T) {
+	in := "https://live.douyin.com/444,主播:小鹿,录屏:1,截屏:1"
+	out := RebuildLineWithFlags(in, TaskFlags{
+		Record:     true,
+		Screenshot: true,
+		TitleBlock: "带货，挂机\n回放",
+		Danmaku:    1,
+	})
+	want := "https://live.douyin.com/444,主播:小鹿,录屏:1,截屏:1,过滤词:带货|挂机|回放,弹幕:1"
+	if out != want {
+		t.Fatalf("rebuild = %q, want %q", out, want)
+	}
+
+	_, platform, room, name, _, fl := ParseLine(out)
+	if platform != "Douyin" || room != "444" || name != "小鹿" || fl.TitleBlock != "带货|挂机|回放" || fl.Danmaku != 1 {
+		t.Fatalf("roundtrip failed: p=%q r=%q n=%q fl=%+v", platform, room, name, fl)
+	}
+
+	// 强制关闭弹幕写回 弹幕:0，清空过滤词后应剥掉后缀
+	out2 := RebuildLineWithFlags(out, TaskFlags{Record: true, Screenshot: true, Danmaku: 2})
+	if out2 != "https://live.douyin.com/444,主播:小鹿,录屏:1,截屏:1,弹幕:0" {
+		t.Fatalf("rebuild2 = %q", out2)
+	}
+	_, _, _, _, _, fl2 := ParseLine(out2)
+	if fl2.TitleBlock != "" || fl2.Danmaku != 2 {
+		t.Fatalf("roundtrip2 failed: %+v", fl2)
+	}
+}
+
+func TestMatchBlockedTitle(t *testing.T) {
+	if kw, hit := matchBlockedTitle("今晚练舞不带货？", "回放,挂机", "带货|睡觉"); !hit || kw != "带货" {
+		t.Fatalf("应命中单主播词「带货」，实际 kw=%q hit=%v", kw, hit)
+	}
+	if kw, hit := matchBlockedTitle("LIVE Replay 录播回放", "replay,带货", ""); !hit || kw != "replay" {
+		t.Fatalf("应大小写不敏感命中 replay，实际 kw=%q hit=%v", kw, hit)
+	}
+	if kw, hit := matchBlockedTitle("今晚跳新舞", "回放,带货,挂机", "睡觉"); hit {
+		t.Fatalf("正常标题不应被过滤，实际命中 %q", kw)
+	}
+	if _, hit := matchBlockedTitle("", "回放,带货", "挂机"); hit {
+		t.Fatal("空标题不应误过滤")
 	}
 }

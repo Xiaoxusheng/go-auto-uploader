@@ -16,9 +16,10 @@ import "time"
 
 // Options 打分与裁切参数。
 type Options struct {
-	// MotionWeight / AudioWeight 双因子权重。
-	MotionWeight float64
-	AudioWeight  float64
+	// MotionWeight / AudioWeight / DanmakuWeight 三因子权重（DanmakuWeight 默认 0，保持既有双因子基线不变）。
+	MotionWeight  float64
+	AudioWeight   float64
+	DanmakuWeight float64
 	// Threshold 综合分阈值，单位是自适应 z 分（不是绝对量）。
 	Threshold float64
 	// ExitRatio 迟滞退出比：正段内分数降到 Threshold*ExitRatio 以下才退出。
@@ -40,8 +41,46 @@ type Options struct {
 	SmoothWindow int
 	// Pad 每段前后各扩几秒，让高光有头有尾。
 	Pad int
+	// MinBStd 段级空间门槛：候选段 bstd（3×3 块间 std）低于此值则丢弃。
+	// 用于压礼物特效/切近景/空镜等伪运动（缺陷 D/E）。0=关闭。
+	// 需配套 Blocks 数据（SelectWithBlocks / ExtractBlocks）。
+	MinBStd float64
+	// MinAC1 段级时序门槛：运动量 lag-1 自相关低于此值则丢弃（压礼物短促爆发）。
+	// 0=关闭。grid_de：dance vs gift AUC 0.87，不依赖空间块。
+	MinAC1 float64
+	// MinClose 段级中心集中度门槛：WindowCenterRatio 低于此值则丢弃。
+	// 0=关闭，需 Blocks。与 MinAC1 秩组合在金标上 dance vs D/E AUC 0.92。
+	MinClose float64
+	// PoseGate 姿态语义门（可空）：对候选段抽帧跑人体姿态（internal/pose），
+	// 砍掉「近景聊天 / 连麦 / 无人特效」类误检段。段级模拟：
+	// 非舞秒砍 89% @ 真舞秒损 13%（docs/highlight-spatial-de.md §19）。
+	// nil=关闭；纯 Go 构建下姿态推理不可用，门自动失效（段照常保留）。
+	PoseGate *PoseGateParams
 	// Threads ffmpeg 解码线程数，用于限制对录制进程的 CPU 抢占；<=0 表示交给 ffmpeg 自动。
 	Threads int
+}
+
+// PoseGateParams 姿态语义门参数（纯数据载体；推理在 internal/pose，cgo 构建才有实现）。
+type PoseGateParams struct {
+	// Enabled 总开关（config highlight_pose_gate.enable）。
+	Enabled bool
+	// DetMin 段内姿态检出率下限：低于视为无人/特效场，整段拒。
+	DetMin float64
+	// VisMin 关键点置信度均值下限（全身入镜才是舞）。
+	VisMin float64
+	// FaceMax 双眼间距/帧宽上限（脸大=近景聊天）。
+	FaceMax float64
+	// KeepRatio 段内通过秒占比达到该值才保留段。
+	KeepRatio float64
+	// FPS 段内抽帧率（默认 5：奈奎斯特 2.5Hz，覆盖舞曲节拍 1.7~2.3Hz，
+	// 为将来节拍耦合特征免重抽）。
+	FPS int
+	// DllPath/ModelPath onnxruntime.dll 与 yolov8n-pose.onnx 路径（空=exe 同目录默认名）。
+	DllPath, ModelPath string
+	// 学习型门头段级投票（灰度）：enable 时段内头判舞窗占比 ≥ Frac 才保留段。
+	HeadFilterEnable bool
+	HeadModel        string
+	HeadFrac         float64
 }
 
 // DefaultOptions 返回经验默认值（基于真实素材校准，勿随意改动阈值方向）。
@@ -61,10 +100,11 @@ func DefaultOptions() Options {
 	}
 }
 
-// Series 是分析得到的双通道时序数据，按秒对齐。
+// Series 是分析得到的时序数据，按秒对齐；Danmaku 为可选旁路弹幕活跃度曲线。
 type Series struct {
-	Motion []float64 `json:"motion"` // 画面运动量（帧差 YAVG 的每秒均值），越大动作越剧烈
-	Audio  []float64 `json:"audio"`  // 音频 RMS（dBFS，负值），越大越响
+	Motion  []float64 `json:"motion"`            // 画面运动量（帧差 YAVG 的每秒均值），越大动作越剧烈
+	Audio   []float64 `json:"audio"`             // 音频 RMS（dBFS，负值），越大越响
+	Danmaku []float64 `json:"danmaku,omitempty"` // 弹幕每秒加权活跃度（可选，无弹幕或权重为 0 时不参与打分）
 }
 
 // Len 返回按秒对齐后的可用长度（取两路较短者）。

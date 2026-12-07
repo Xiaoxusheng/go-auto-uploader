@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -19,6 +20,15 @@ func apiRecorderConfig(w http.ResponseWriter, r *http.Request) {
 		}
 
 		prev := Config()
+		// 海外代理地址校验：空表示清空（回退环境变量），非空必须为合法 http/https/socks5 URL
+		proxyVal := strings.TrimSpace(c.OverseasProxy)
+		if proxyVal != "" {
+			pu, perr := url.Parse(proxyVal)
+			if perr != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https" && pu.Scheme != "socks5" && pu.Scheme != "socks5h") {
+				hookJSONErr(w, r, http.StatusBadRequest, "海外代理地址格式非法，请使用 http:// 或 socks5://host:port")
+				return
+			}
+		}
 		// 视频水印决定 ffmpeg 是否重编码，只在进程启动时生效
 		wmEnableChanged := prev.VideoWatermarkEnable != c.VideoWatermarkEnable
 
@@ -68,13 +78,60 @@ func apiRecorderConfig(w http.ResponseWriter, r *http.Request) {
 			if c.HighlightMergeGap > 0 {
 				b.HighlightMergeGap = c.HighlightMergeGap
 			}
+			if c.HighlightSmoothWindow > 0 {
+				b.HighlightSmoothWindow = c.HighlightSmoothWindow
+			}
 			// ExitRatio 的 0 是合法值（关闭迟滞），不能用 >0 当「未提交」，
 			// 否则 API 一旦打开就关不掉（审查 critical）。非法值夹到 0。
 			b.HighlightExitRatio = c.HighlightExitRatio
 			if b.HighlightExitRatio < 0 || b.HighlightExitRatio >= 1 {
 				b.HighlightExitRatio = 0
 			}
+			b.HighlightMinAC1 = c.HighlightMinAC1
+			if b.HighlightMinAC1 < 0 || b.HighlightMinAC1 >= 1 {
+				b.HighlightMinAC1 = 0
+			}
+			// 分析并行路数：0 = 未提交保留现值；越界值由 ApplyDefaults 钳制（1-4）。
+			if c.HighlightAnalyzeWorkers > 0 {
+				b.HighlightAnalyzeWorkers = c.HighlightAnalyzeWorkers
+			}
+			// 认领保留时长（分钟）：指针字段，nil = 未提交保留现值；
+			// 非法值（≤0 / 越界）由 ClaimTTLMinutes 读取时钳制，不在这里改写。
+			if c.HighlightClaimTTLMin != nil && *c.HighlightClaimTTLMin > 0 {
+				b.HighlightClaimTTLMin = c.HighlightClaimTTLMin
+			}
 			b.HighlightOnlyUpload = c.HighlightOnlyUpload
+			// 存储溢出护栏：备选目录整体替换（nil=未提交保留现值，空数组=清空即关闭）；
+			// 阈值直接赋值，缺省与归一化交给 ApplyDefaults。
+			if c.SavePathFallbacks != nil {
+				b.SavePathFallbacks = c.SavePathFallbacks
+			}
+			b.MinFreeGB = c.MinFreeGB
+			b.OverseasProxy = proxyVal
+			b.TitleBlockKeywords = strings.TrimSpace(c.TitleBlockKeywords)
+			b.DanmakuEnable = c.DanmakuEnable
+			b.DanmakuUpload = c.DanmakuUpload
+			b.HighlightDanmakuW = c.HighlightDanmakuW
+			if b.HighlightDanmakuW < 0 {
+				b.HighlightDanmakuW = 0
+			}
+			// 花屏检测：开关直接赋值；动作只在提交了非空值时才覆盖
+			//（空串 = 未提交保留现值，非法值由 ApplyDefaults 回落 log）；
+			// 数值项 0 都不是合法取值，用 > 0 判定。
+			// 这些项在检测 ticker 里每次触发都重读配置，属热生效，无需重开会话。
+			b.FlawDetectEnable = c.FlawDetectEnable
+			if c.FlawDetectAction != "" {
+				b.FlawDetectAction = c.FlawDetectAction
+			}
+			if c.FlawDetectInterval > 0 {
+				b.FlawDetectInterval = c.FlawDetectInterval
+			}
+			if c.FlawDetectRatio > 0 {
+				b.FlawDetectRatio = c.FlawDetectRatio
+			}
+			if c.FlawMaxRestarts > 0 {
+				b.FlawMaxRestarts = c.FlawMaxRestarts
+			}
 		})
 
 		if err := PersistConfig(); err != nil {
@@ -106,8 +163,11 @@ func apiRecorderCookies(w http.ResponseWriter, r *http.Request) {
 		}
 
 		builtinCookieMutex.Lock()
+		var prevCk BuiltinCookieConfig
 		if builtinCookies == nil {
 			builtinCookies = &BuiltinCookieConfig{}
+		} else {
+			prevCk = *builtinCookies
 		}
 		builtinCookies.Douyin = c.Douyin
 		builtinCookies.Kuaishou = c.Kuaishou
@@ -121,6 +181,7 @@ func apiRecorderCookies(w http.ResponseWriter, r *http.Request) {
 		if err := PersistConfig(); err != nil {
 			log.Printf("[BUILTIN] ⚠️ Cookie 落盘失败: %v", err)
 		}
+		onCookiesUpdated(prevCk, ck)
 		hookJSONOK(w, r, nil)
 		return
 	}
@@ -291,6 +352,8 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 		Window        *string `json:"window"`         // 录制时段 "HH:MM-HH:MM"，""=全天
 		Highlight     *int    `json:"highlight"`      // 0=跟随全局 1=强制开 2=强制关（离线后处理）
 		HighlightOnly *int    `json:"highlight_only"` // 0=跟随全局 1=只传高光 2=原片与高光都传
+		TitleBlock    *string `json:"title_block"`    // 单主播标题过滤词（逗号/竖线/换行分隔），""=清空
+		Danmaku       *int    `json:"danmaku"`        // 0=跟随全局 1=强制开 2=强制关
 	}
 
 	if err := hookParseEncrypted(r, &req); err != nil {
@@ -341,14 +404,20 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 		if req.HighlightOnly != nil && *req.HighlightOnly >= 0 && *req.HighlightOnly <= 2 {
 			cur.HighlightOnly = *req.HighlightOnly
 		}
-		// 录屏/截屏开关变化需要重开会话；截图间隔、截图水印、最长录制时长与高光
-		// 由抽帧循环/录制巡检/离线后处理热读取，无需断流；画质决定拉流档位，
-		// 切片时长决定 ffmpeg 分段参数，两者都只在进程启动时生效，须重开会话
+		if req.TitleBlock != nil {
+			cur.TitleBlock = normalizeTitleBlock(*req.TitleBlock)
+		}
+		if req.Danmaku != nil && *req.Danmaku >= 0 && *req.Danmaku <= 2 {
+			cur.Danmaku = *req.Danmaku
+		}
+		// 录屏/截屏开关变化需要重开会话；截图间隔、截图水印、最长录制时长、标题过滤词与高光
+		// 由抽帧循环/录制巡检/离线后处理热读取，无需断流；画质、切片时长、视频水印与弹幕开关
+		// 在会话启动时生效，变更时按需无退避重开会话。
 		modeChanged := cur.Record != prev.Record || cur.Screenshot != prev.Screenshot
-		// 视频水印与拉流画质只在 ffmpeg 启动时生效：变化且正在录屏时须重开会话
 		wmChanged := cur.Watermark != prev.Watermark
 		qualityChanged := cur.Quality != prev.Quality
 		segmentChanged := cur.SegmentTime != prev.SegmentTime
+		danmakuChanged := cur.Danmaku != prev.Danmaku
 		setBuiltinTaskFlags(req.Platform, req.RoomID, cur)
 		persistBuiltinFlagsToTxt(req.Platform, req.RoomID, cur)
 		if existing, ok := builtinStatusMap.Load(key); ok {
@@ -363,6 +432,8 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 			task.Window = cur.Window
 			task.Highlight = cur.Highlight
 			task.HighlightOnly = cur.HighlightOnly
+			task.TitleBlock = cur.TitleBlock
+			task.Danmaku = cur.Danmaku
 			builtinStatusMap.Store(key, &task)
 		}
 		if wmChanged {
@@ -392,7 +463,7 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 		}
 		// 录屏/截屏/画质/水印/切片实际变化 → 直接取消；纯水印或画质变化 → 先打配置重载标记
 		//（让监控循环知道这是配置重开、不是断流，避免误报下播）
-		if modeChanged || wmChanged || qualityChanged || segmentChanged {
+		if modeChanged || wmChanged || qualityChanged || segmentChanged || danmakuChanged {
 			if !modeChanged {
 				markConfigRestart(key)
 			}
@@ -428,6 +499,41 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 		if p := NewBuiltinPlatform(req.Platform); p != nil {
 			wrapperStartMonitorIfNotRunning(p, req.RoomID)
 		}
+	case "probe_now":
+		// 立即探测：打断休眠等待立即触发下一轮 GetStreamURL；录制中不打断，避免误停流。
+		if state, _ := builtinTaskStates.Load(key); state == "paused" {
+			hookJSONErr(w, r, http.StatusBadRequest, "任务已暂停，请先恢复监控后再探测")
+			return
+		}
+		if existing, ok := builtinStatusMap.Load(key); ok {
+			if isBuiltinLiveStatus(existing.(*BuiltinTaskStatus).Status) {
+				hookJSONOK(w, r, nil)
+				return
+			}
+		}
+		if cancel, ok := builtinCancels.Load(key); ok {
+			log.Printf("[BUILTIN] 🔍 手动触发立即探测: %s %s", req.Platform, req.RoomID)
+			cancel.(context.CancelFunc)()
+		}
+	case "cut_now":
+		// 手动切段：录制中打配置重载标记并优雅收尾当前分片，立即无缝续录下一段（不报下播、无 30s 退避）。
+		if state, _ := builtinTaskStates.Load(key); state != "running" {
+			hookJSONErr(w, r, http.StatusBadRequest, "任务未在运行，无法切段")
+			return
+		}
+		isLive := false
+		if existing, ok := builtinStatusMap.Load(key); ok {
+			isLive = isBuiltinLiveStatus(existing.(*BuiltinTaskStatus).Status)
+		}
+		if !isLive {
+			hookJSONErr(w, r, http.StatusBadRequest, "当前未在录制，无法切段")
+			return
+		}
+		markConfigRestart(key)
+		if cancel, ok := builtinCancels.Load(key); ok {
+			log.Printf("[BUILTIN] ✂️ 手动切段并无缝续录: %s %s", req.Platform, req.RoomID)
+			cancel.(context.CancelFunc)()
+		}
 	case "delete":
 		builtinTaskStates.Store(key, "deleted")
 		if cancel, ok := builtinCancels.Load(key); ok {
@@ -437,6 +543,8 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 		builtinStatusMap.Delete(key)
 		builtinActiveTasks.Delete(key)
 		clearBuiltinDebounce(key)
+		resetSessionRuntimeMetrics(key)
+		clearLastError(key)
 	}
 	triggerBuiltinBroadcast()
 	hookJSONOK(w, r, nil)
@@ -477,7 +585,7 @@ func apiRecorderControlAll(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		os.WriteFile("builtin_urls.txt", []byte(strings.Join(newLines, "\n")+"\n"), 0644)
+		_ = writeBuiltinURLsFile([]byte(strings.Join(newLines, "\n") + "\n"))
 	}
 	builtinAnchorLinesMutex.Unlock()
 

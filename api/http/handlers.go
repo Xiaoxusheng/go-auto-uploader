@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"upload/internal/auth"
 	"upload/internal/config"
 	"upload/internal/logx"
+	"upload/internal/remote"
 	"upload/internal/storage"
 	"upload/internal/ws"
 )
@@ -170,16 +173,9 @@ func (s *Server) handleLiveTasks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	page, _ := strconv.Atoi(q.Get("page"))
-	limit, _ := strconv.Atoi(q.Get("limit"))
+	page, limit := parsePage(q.Get("page"), q.Get("limit"))
 	status := q.Get("status")
 	filename := q.Get("filename")
-	if page < 1 {
-		page = 1
-	}
-	if limit < 1 {
-		limit = 50
-	}
 	filtered := make([]*storage.HistoryRecord, 0)
 	for _, record := range app.HistoryStore.Snapshot() {
 		if status != "" && !strings.Contains(record.Status, status) {
@@ -191,14 +187,10 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		filtered = append(filtered, record)
 	}
 	total := len(filtered)
-	start := (page - 1) * limit
-	if start >= total {
+	start, end, ok := pageRange(page, limit, total)
+	if !ok {
 		s.sendJSONSuccess(w, r, map[string]interface{}{"items": []map[string]interface{}{}, "total": total})
 		return
-	}
-	end := start + limit
-	if end > total {
-		end = total
 	}
 	items := make([]map[string]interface{}, 0, end-start)
 	for _, record := range filtered[start:end] {
@@ -312,16 +304,117 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		prev := app.AppCfg()
 		newConfig.DashboardUser = prev.DashboardUser
 		newConfig.DashboardPass = prev.DashboardPass
+		// 姿态门配置不在设置表单里：UI 整包提交时 incoming 恒为 nil，
+		// 不回填会把已启用的门静默清掉（同 GOLIVE_READINESS 里 exit_ratio 的教训）
+		if newConfig.Builtin.HighlightPoseGate == nil {
+			newConfig.Builtin.HighlightPoseGate = prev.Builtin.HighlightPoseGate
+		}
+		// 投稿功能已从控制台移除，但 config.json 的 bilibili 段仍是手动 CLI
+		// （cmd/bpublish）的凭据来源（sessdata / bili_jct / dedeuserid）。
+		// 这里是整包替换，表单不再回传该段 —— 不回填就等于用户点一次保存
+		// 把那份凭据洗掉，且无处恢复。
+		newConfig.Bilibili = prev.Bilibili
 		app.CfgStore.Replace(newConfig)
+		saved := app.AppCfg()
 		app.SaveConfigToFile()
-		log.Printf("[CONTROL] ⚙️ 用户保存了新配置，目标扫描目录已变更为: [%s]，加密模式: %v，上传开关: %v，TS转MP4: %v",
-			strings.Join(newConfig.Dirs, " | "), newConfig.EnableEncryption, newConfig.EnableUpload, newConfig.ConvertMP4)
+		if app.RemoteCli != nil && (prev.RemoteServer != saved.RemoteServer || prev.RemoteUser != saved.RemoteUser || prev.RemotePass != saved.RemotePass) {
+			app.RemoteCli.SetCredentials(saved.RemoteServer, saved.RemoteUser, saved.RemotePass)
+		}
+		log.Printf("[CONTROL] ⚙️ 用户保存了新配置，目标扫描目录: [%s]，远端根目录: %s（上传前缀: %s），加密模式: %v，上传开关: %v，TS转MP4: %v",
+			strings.Join(saved.Dirs, " | "), saved.RemoteBaseDir(), saved.SafeBaseDir(), saved.EnableEncryption, saved.EnableUpload, saved.ConvertMP4)
+		if saved.EnableUpload && (prev.RemoteBaseDir() != saved.RemoteBaseDir() || prev.RemoteServer != saved.RemoteServer || !prev.EnableUpload) {
+			go func() {
+				if err := app.Login(); err == nil {
+					ctx := app.AppCtx
+					if ctx == nil {
+						ctx = context.Background()
+					}
+					app.VerifyRemoteBasePath(ctx)
+				}
+			}()
+		}
 		app.TriggerScan("config-update")
 		app.TriggerReportReset()
 		s.sendJSONSuccess(w, r, nil)
 	default:
 		s.sendJSONError(w, r, http.StatusMethodNotAllowed, "Method not allowed")
 	}
+}
+
+// handleCheckRemotePath 在控制台保存前实时检测 OpenList 登录与远端挂载根目录是否存在。
+func (s *Server) handleCheckRemotePath(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.sendJSONError(w, r, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var req struct {
+		RemoteServer   string `json:"remoteServer"`
+		RemoteUser     string `json:"remoteUser"`
+		RemotePass     string `json:"remotePass"`
+		RemoteBasePath string `json:"remoteBasePath"`
+	}
+	if err := s.parseEncryptedRequest(r, &req); err != nil {
+		s.sendJSONError(w, r, http.StatusBadRequest, "非法请求体或解密异常")
+		return
+	}
+	cur := app.AppCfg()
+	serverURL := strings.TrimSpace(req.RemoteServer)
+	if serverURL == "" {
+		serverURL = strings.TrimSpace(cur.RemoteServer)
+	}
+	u, perr := url.Parse(serverURL)
+	if perr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		s.sendJSONError(w, r, http.StatusBadRequest, "远端服务器 API 地址无效，请使用 http:// 或 https://")
+		return
+	}
+	user := req.RemoteUser
+	if strings.TrimSpace(user) == "" {
+		user = cur.RemoteUser
+	}
+	pass := req.RemotePass
+	if pass == "" {
+		pass = cur.RemotePass
+	}
+	tmpCfg := config.Config{RemoteBasePath: req.RemoteBasePath}
+	resolvedBase := tmpCfg.RemoteBaseDir()
+	resolvedSafe := tmpCfg.SafeBaseDir()
+
+	cli := remote.NewOpenListClient(serverURL, user, pass, &http.Client{Timeout: 12 * time.Second})
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if err := cli.Login(ctx); err != nil {
+		s.sendJSONSuccess(w, r, map[string]interface{}{
+			"ok":                 false,
+			"exists":             false,
+			"mount_ok":           false,
+			"resolved_base":      resolvedBase,
+			"resolved_safe_base": resolvedSafe,
+			"message":            fmt.Sprintf("登录 OpenList 失败: %v（请核对服务地址、账号与密码）", err),
+		})
+		return
+	}
+
+	exists, mountOK, detail, err := cli.VerifyBasePath(ctx, resolvedBase)
+	if err != nil {
+		s.sendJSONSuccess(w, r, map[string]interface{}{
+			"ok":                 false,
+			"exists":             false,
+			"mount_ok":           false,
+			"resolved_base":      resolvedBase,
+			"resolved_safe_base": resolvedSafe,
+			"message":            fmt.Sprintf("请求 OpenList 路径校验失败: %v", err),
+		})
+		return
+	}
+	s.sendJSONSuccess(w, r, map[string]interface{}{
+		"ok":                 exists || mountOK,
+		"exists":             exists,
+		"mount_ok":           mountOK,
+		"resolved_base":      resolvedBase,
+		"resolved_safe_base": resolvedSafe,
+		"message":            detail,
+	})
 }
 
 func (s *Server) handleCookies(w http.ResponseWriter, r *http.Request) {
@@ -526,26 +619,57 @@ func (s *Server) handleRecorderLogs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	page, _ := strconv.Atoi(q.Get("page"))
-	limit, _ := strconv.Atoi(q.Get("limit"))
+	page, limit := parsePage(q.Get("page"), q.Get("limit"))
+	filtered := app.AppLogs.Snapshot(q.Get("level"), q.Get("keyword"))
+	total := len(filtered)
+	start, end, ok := pageRange(page, limit, total)
+	if !ok {
+		s.sendJSONSuccess(w, r, map[string]interface{}{"items": []*logx.Entry{}, "total": total})
+		return
+	}
+	s.sendJSONSuccess(w, r, map[string]interface{}{"items": filtered[start:end], "total": total})
+}
+
+// maxPageLimit 分页上限：防止 ?limit=100000000 这类请求一次性构造巨型切片。
+const maxPageLimit = 500
+
+// parsePage 解析分页参数，非法值回落到第 1 页 / 50 条。
+func parsePage(pageRaw, limitRaw string) (page, limit int) {
+	page, _ = strconv.Atoi(pageRaw)
+	limit, _ = strconv.Atoi(limitRaw)
 	if page < 1 {
 		page = 1
 	}
 	if limit < 1 {
 		limit = 50
 	}
-	filtered := app.AppLogs.Snapshot(q.Get("level"), q.Get("keyword"))
-	total := len(filtered)
-	start := (page - 1) * limit
-	if start >= total {
-		s.sendJSONSuccess(w, r, map[string]interface{}{"items": []*logx.Entry{}, "total": total})
-		return
+	if limit > maxPageLimit {
+		limit = maxPageLimit
 	}
-	end := start + limit
+	return page, limit
+}
+
+// pageRange 计算 [start,end) 切片范围。
+//
+// 必须先用页数把 page 夹住再算偏移：直接 (page-1)*limit 在 page 取
+// MaxInt64 时会整数溢出成负数，随后 filtered[负数:...] 直接 panic。
+// 返回 ok=false 表示该页越界（调用方回空列表）。
+func pageRange(page, limit, total int) (start, end int, ok bool) {
+	if total <= 0 || limit <= 0 {
+		return 0, 0, false
+	}
+	if page > (total+limit-1)/limit {
+		return 0, 0, false
+	}
+	start = (page - 1) * limit
+	if start >= total {
+		return 0, 0, false
+	}
+	end = start + limit
 	if end > total {
 		end = total
 	}
-	s.sendJSONSuccess(w, r, map[string]interface{}{"items": filtered[start:end], "total": total})
+	return start, end, true
 }
 
 func (s *Server) handleLogsDownload(w http.ResponseWriter, r *http.Request) {
@@ -601,6 +725,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	// 控制台 WS 只收 ping/pong 这类小消息，限制单帧大小避免异常客户端用超大帧吃内存。
+	conn.SetReadLimit(1 << 20)
 	if app.WSHub == nil {
 		app.InitHubs()
 	}

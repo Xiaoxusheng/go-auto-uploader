@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"upload/internal/logx"
 	"upload/internal/naming"
 	"upload/internal/ratelimit"
+	"upload/internal/recorder"
 	"upload/internal/remote"
 	"upload/internal/storage"
 	"upload/internal/uploader"
@@ -25,6 +28,7 @@ import (
 type CLI struct {
 	Dirs               string
 	Server             string
+	RemoteBasePath     string
 	Workers            int
 	Rate               int
 	DayRate            int
@@ -92,6 +96,35 @@ func BroadcastWS(msgType string, payload interface{}) {
 	}
 }
 
+// EffectiveSafeBaseDir 动态返回当前配置生效的 OpenList 远端安全上传前缀（热生效）。
+func EffectiveSafeBaseDir() string {
+	return AppCfg().SafeBaseDir()
+}
+
+// VerifyRemoteBasePath 校验当前配置的 OpenList 远端挂载根目录是否存在；
+// 若未挂载，输出明确告警与排查指引（非阻塞，不中断主流程）。
+func VerifyRemoteBasePath(ctx context.Context) {
+	cfg := AppCfg()
+	if !cfg.EnableUpload || RemoteCli == nil {
+		return
+	}
+	base := cfg.RemoteBaseDir()
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	exists, mountOK, detail, err := RemoteCli.VerifyBasePath(checkCtx, base)
+	if err != nil {
+		log.Printf("[CONFIG][WARN] ⚠️ 预检 OpenList 远端根目录 %q 失败（暂不拦截上传）: %v", base, err)
+		return
+	}
+	if exists || mountOK {
+		log.Printf("[CONFIG] ✅ OpenList 远端上传根目录校验通过: %s（上传前缀: %s）", detail, cfg.SafeBaseDir())
+		return
+	}
+	msg := fmt.Sprintf("%s。请在「系统设置 → 远端上传根目录」或 config.json 的 remoteBasePath 中填写 OpenList 实际的存储挂载路径（如 /百度网盘、/115网盘）。", detail)
+	log.Printf("[CONFIG][WARN] ❌ %s", msg)
+	SendAlert("warning", "OpenList 远端根目录不存在", msg)
+}
+
 // ensurePipeline 装配上传管线。
 func ensurePipeline() *uploader.Pipeline {
 	if Pipeline != nil {
@@ -102,14 +135,15 @@ func ensurePipeline() *uploader.Pipeline {
 		ff = FFmpegPathHook()
 	}
 	Pipeline = &uploader.Pipeline{
-		SafeBaseDir: SafeBaseDir,
-		ConvertMP4:  func() bool { return AppCfg().ConvertMP4 },
-		FFmpegPath:  func() string { return ff },
-		HashDB:      HashDB,
-		History:     HistoryStore,
-		Success:     SuccessStore,
-		DirStatus:   DirStatusStore,
-		MarkDirty:   MarkDirty,
+		SafeBaseDir:     SafeBaseDir,
+		SafeBaseDirFunc: EffectiveSafeBaseDir,
+		ConvertMP4:      func() bool { return AppCfg().ConvertMP4 },
+		FFmpegPath:      func() string { return ff },
+		HashDB:          HashDB,
+		History:         HistoryStore,
+		Success:         SuccessStore,
+		DirStatus:       DirStatusStore,
+		MarkDirty:       MarkDirty,
 		OnUpload: func(ctx context.Context, local, remotePath string, size int64) bool {
 			return Upload(local, remotePath, size)
 		},
@@ -128,7 +162,7 @@ func HandleFile(path string) {
 	if shouldSkipUpload(path) {
 		return
 	}
-	ensurePipeline().HandleFile(context.Background(), path, AppCfg().Dirs)
+	ensurePipeline().HandleFile(context.Background(), path, ScanRoots())
 }
 
 // RecordSuccess 记录上传成功。
@@ -141,6 +175,11 @@ func RecordSuccess(remotePath, name string, size int64) {
 		Size:     size,
 	})
 }
+
+// shutdownGrace 优雅停机时等待录制收尾的上限。
+// RecordStream 对 ffmpeg 的最长收尾等待是 10s（向 stdin 发 q，超时才强杀），
+// 再加监控协程退出与在途探测的余量，取 15s。必须显著大于 10s。
+const shutdownGrace = 15 * time.Second
 
 // Run 启动完整应用生命周期（阻塞直到 SIGINT/SIGTERM）。
 func Run(opts Options) {
@@ -161,6 +200,7 @@ func Run(opts Options) {
 	if err := CfgStore.LoadFromDisk(config.CLI{
 		Dirs:               cli.Dirs,
 		Server:             cli.Server,
+		RemoteBasePath:     cli.RemoteBasePath,
 		Workers:            cli.Workers,
 		Rate:               cli.Rate,
 		DayRate:            cli.DayRate,
@@ -189,6 +229,10 @@ func Run(opts Options) {
 		log.Println("[CONFIG] ⚠️ 未配置扫描目录：可通过 -dirs 参数指定，或在 config.json / Web 控制台中配置 dirs 后再启动扫描")
 	}
 
+	// 存储溢出护栏告警出口：录制引擎落盘空间不足时下发控制台告警
+	// （recorder 不可反向 import app，只能由 app 注入）
+	recorder.AlertHook = SendAlert
+
 	// 运行时数据统一落到 config.dataDir，并迁移启动目录里的历史数据文件
 	ApplyDataDir()
 	SuccessStore.Load()
@@ -211,8 +255,21 @@ func Run(opts Options) {
 	AddLog("info", "系统初始化完成，启动中...", "")
 
 	if opts.StartWeb != nil {
+		// 端口预检：StartWeb 跑在独立 goroutine 里，端口被占用时它会 log.Fatalf → os.Exit(1)。
+		// 若那时录制已经拉起（下面的 RunOnce），ffmpeg 子进程会被丢成孤儿——它们会继续录
+		// 同一路流、持续写盘且永远不会被上传。所以必须在拉起任何录制之前先把端口探一遍，
+		// 冲突就直接退出（此时进程还没派生任何 ffmpeg，退出是干净的）。
+		if err := probeListenPort(cli.WebPort); err != nil {
+			log.Fatalf("[WEB] 端口 %d 不可用，拒绝启动（避免第二个实例拉起录制后退出、把 ffmpeg 丢成孤儿）: %v", cli.WebPort, err)
+		}
 		go opts.StartWeb(cli.WebPort)
 	}
+	// 应用上下文必须在启动任何依赖它的 goroutine 之前同步创建。
+	// 原实现把赋值放在 manageWorkers 协程里，而 dirStatusPersistLoop /
+	// successLogPersistLoop 在另一个协程读 AppCtx —— 调度顺序不定时读到 nil，
+	// stop 通道永不关闭：持久化协程泄漏，停机时最近一批成功记录/目录状态丢失。
+	AppCtx, AppCancel = context.WithCancel(context.Background())
+
 	go queueStatusLoop()
 	go reportLoop()
 	go dirStatusPersistLoop()
@@ -232,7 +289,18 @@ func Run(opts Options) {
 		if AppCancel != nil {
 			AppCancel()
 		}
-		time.Sleep(2 * time.Second)
+		// ⚠️ AppCancel 管不到内置录制：监控协程的 ctx 是 context.Background() 自建的，
+		// AppCtx 只传给了上传池。必须显式停录制，否则 os.Exit 会把 ffmpeg 子进程
+		// 丢成孤儿——它们会继续录制同一路流、持续写盘且永远不会被上传。
+		// （历史 bug：这里原来只 Sleep(2s)，而录制收尾最长需要 10s。）
+		if n := recorder.StopAllRecordings(); n > 0 {
+			log.Printf("[SYSTEM] 已通知 %d 路录制收尾，等待中（最多 %s）…", n, shutdownGrace)
+		}
+		if recorder.WaitActiveTasks(shutdownGrace) {
+			log.Printf("[SYSTEM] ✅ 录制已全部收尾，安全退出")
+		} else {
+			log.Printf("[SYSTEM] ⚠️ 仍有 %d 路录制未收尾，强制退出", recorder.ActiveTaskCount())
+		}
 		os.Exit(0)
 	}()
 
@@ -241,7 +309,9 @@ func Run(opts Options) {
 	atomic.StoreInt64(&DynInterval, int64(currentDynamicInterval))
 
 	if IsRunning() {
-		_ = Login()
+		if err := Login(); err == nil {
+			go VerifyRemoteBasePath(AppCtx)
+		}
 		activeCount := RunOnce("auto", currentDynamicInterval)
 		currentDynamicInterval = adjustInterval(baseInterval, activeCount, currentDynamicInterval)
 	}
@@ -275,6 +345,17 @@ func Run(opts Options) {
 	}
 }
 
+// probeListenPort 试绑端口后立即释放，用于在拉起任何录制之前发现端口冲突。
+// 与随后真正的 ListenAndServe 之间存在极小的 TOCTOU 窗口，但足以挡住
+// "第二个实例抢同一端口"这类场景——那是孤儿 ffmpeg 的主要来源。
+func probeListenPort(port int) error {
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return err
+	}
+	return ln.Close()
+}
+
 func adjustInterval(base, activeCount, current int) int {
 	if activeCount > 0 {
 		newInterval := base / (activeCount + 1)
@@ -295,7 +376,7 @@ func adjustInterval(base, activeCount, current int) int {
 }
 
 func manageWorkers() {
-	AppCtx, AppCancel = context.WithCancel(context.Background())
+	// AppCtx/AppCancel 由 Run 在启动 goroutine 前创建（见调用点注释）。
 	UploadPool = uploader.NewWorkerPool(TaskQueue, func(ctx context.Context, path string) {
 		atomic.AddInt64(&ActiveWorker, 1)
 		defer atomic.AddInt64(&ActiveWorker, -1)
@@ -360,9 +441,35 @@ func PauseOnFailure(reason string) {
 	}
 }
 
+// ScanRoots 上传扫描与文件归属判定的根目录集合：config.dirs + 录制备选落盘目录。
+// 存储溢出护栏切换后，备选目录里的录制文件必须能被扫描上传、被 DetectRoot 归属
+// （否则 pipeline 会按 NO_ROOT_MATCH 直接跳过），并参与源片兜底清理。
+// cfg.Dirs 各项保持原样返回（兼容既有 dir_status 键），备选目录以归一化形式追加。
+func ScanRoots() []string {
+	cfg := AppCfg()
+	out := make([]string, 0, len(cfg.Dirs)+4)
+	seen := make(map[string]bool, len(cfg.Dirs)+4)
+	for _, d := range cfg.Dirs {
+		key := filepath.Clean(strings.TrimSpace(d))
+		if key == "" || key == "." || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, d)
+	}
+	for _, fb := range recorder.FallbackRoots() {
+		if seen[fb] {
+			continue
+		}
+		seen[fb] = true
+		out = append(out, fb)
+	}
+	return out
+}
+
 // DetectRoot 根目录反推。
 func DetectRoot(path string) string {
-	return naming.DetectRoot(path, AppCfg().Dirs)
+	return naming.DetectRoot(path, ScanRoots())
 }
 
 // ApplyDataDir 解析 dataDir、迁移历史数据文件，并把各持久化 store 重定向过去。

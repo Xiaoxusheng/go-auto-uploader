@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -214,6 +215,9 @@ func InitBuiltinRecorder(mux *http.ServeMux) {
 	// Cookie 健康巡检：B 站/Twitch 权威探活 + 全平台连续错误被动检测，异常经通知钩子告警
 	go builtinCookieHealthLoop()
 
+	// 花屏坏分片过期清理：防止隔离上传后的 .flaw 样本长期堆满磁盘
+	go builtinFlawSweepLoop()
+
 	go builtinHotReloadLoop()
 }
 
@@ -239,13 +243,24 @@ func GetBuiltinRecorderTasks() []BuiltinTaskStatus {
 		task.Window = f.Window
 		task.Highlight = f.Highlight
 		task.HighlightOnly = f.HighlightOnly
+		task.TitleBlock = f.TitleBlock
+		task.Danmaku = f.Danmaku
+		taskKey := task.Platform + "_" + task.RoomID
+		if isBuiltinLiveStatus(task.Status) {
+			task.Bitrate = getLiveBitrate(taskKey)
+		} else {
+			task.Bitrate = ""
+		}
+		task.LiveTitle = getLiveTitle(taskKey)
+		task.LastError = getLastError(taskKey)
+		task.FlawCount = flawCount(taskKey)
+		task.ReconnectCount = reconnectCount(taskKey)
+		task.DanmakuCount = getDanmakuCount(taskKey)
 		safeName := sanitizeBuiltinFileName(task.AnchorName)
 		if safeName == "" {
 			safeName = task.RoomID
 		}
-		baseDir := getBuiltinSavePath()
-		targetDir := filepath.Join(baseDir, safeName)
-		task.FileSize = getBuiltinDirSizeStr(targetDir)
+		task.FileSize = getBuiltinAnchorSizeStr(safeName)
 		list = append(list, task)
 		return true
 	})
@@ -304,10 +319,87 @@ func formatBuiltinDuration(d time.Duration) string {
 	return FormatDuration(d)
 }
 
-// getBuiltinDirSizeStr 遍历并计算指定保存目录的总物理文件大小
-func getBuiltinDirSizeStr(path string) string {
+type anchorSizeCacheEntry struct {
+	sizeStr   string
+	updatedAt time.Time
+}
+
+var (
+	anchorSizeCacheMu    sync.Mutex
+	anchorSizeCache      = make(map[string]anchorSizeCacheEntry)
+	anchorSizeRefreshing = make(map[string]bool)
+	anchorSizeCacheTTL   = 30 * time.Second
+)
+
+// invalidateAnchorSizeCache 清空主播目录体积缓存（主要供测试或变更目录时调用）。
+func invalidateAnchorSizeCache() {
+	anchorSizeCacheMu.Lock()
+	clear(anchorSizeCache)
+	clear(anchorSizeRefreshing)
+	anchorSizeCacheMu.Unlock()
+}
+
+// getBuiltinAnchorSizeStr 汇总某主播在全部落盘根目录（主 + 备选）下的目录体积。
+// 存储溢出护栏切换后，同一主播的录像可能分散在多个根目录。
+// 带 30 秒 TTL 缓存：控制台每 2 秒推送一次 builtinTasks，直接全量 WalkDir 会打满磁盘 IOPS；
+// 缓存过期时先返回旧快照并后台单飞刷新，既不阻塞热路径又保持较新展示。
+func getBuiltinAnchorSizeStr(safeName string) string {
+	now := time.Now()
+	anchorSizeCacheMu.Lock()
+	entry, ok := anchorSizeCache[safeName]
+	if ok && now.Sub(entry.updatedAt) < anchorSizeCacheTTL {
+		anchorSizeCacheMu.Unlock()
+		return entry.sizeStr
+	}
+	if ok {
+		// 有旧值：先返回旧值，后台单飞异步刷新，绝不阻塞 2s WS 广播循环
+		if !anchorSizeRefreshing[safeName] {
+			anchorSizeRefreshing[safeName] = true
+			go func(name string) {
+				sz := computeBuiltinAnchorSizeStr(name)
+				anchorSizeCacheMu.Lock()
+				if len(anchorSizeCache) > 1024 {
+					clear(anchorSizeCache)
+				}
+				anchorSizeCache[name] = anchorSizeCacheEntry{sizeStr: sz, updatedAt: time.Now()}
+				delete(anchorSizeRefreshing, name)
+				anchorSizeCacheMu.Unlock()
+			}(safeName)
+		}
+		anchorSizeCacheMu.Unlock()
+		return entry.sizeStr
+	}
+	anchorSizeCacheMu.Unlock()
+
+	sz := computeBuiltinAnchorSizeStr(safeName)
+	anchorSizeCacheMu.Lock()
+	if len(anchorSizeCache) > 1024 {
+		clear(anchorSizeCache)
+	}
+	anchorSizeCache[safeName] = anchorSizeCacheEntry{sizeStr: sz, updatedAt: time.Now()}
+	anchorSizeCacheMu.Unlock()
+	return sz
+}
+
+func computeBuiltinAnchorSizeStr(safeName string) string {
+	var total int64
+	for _, base := range RecordRoots() {
+		dir := filepath.Join(base, safeName)
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			continue
+		}
+		total += getBuiltinDirSize(dir)
+	}
+	if total == 0 {
+		return "0 B"
+	}
+	return formatBuiltinBytes(total)
+}
+
+// getBuiltinDirSize 遍历并计算指定目录的总物理文件大小（字节）
+func getBuiltinDirSize(path string) int64 {
 	var size int64
-	err := filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+	_ = filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -319,10 +411,7 @@ func getBuiltinDirSizeStr(path string) string {
 		}
 		return nil
 	})
-	if err != nil || size == 0 {
-		return "0 B"
-	}
-	return formatBuiltinBytes(size)
+	return size
 }
 
 // formatBuiltinBytes 将庞大的字节数据格式化为易读的 KB/MB/GB 规格字符串

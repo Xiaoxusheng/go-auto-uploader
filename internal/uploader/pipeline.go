@@ -17,17 +17,20 @@ import (
 
 // Pipeline 上传编排依赖（由 app 注入）。
 type Pipeline struct {
-	SafeBaseDir   string
-	ConvertMP4    func() bool
-	FFmpegPath    func() string
-	HashDB        *hashstore.Store
-	History       *storage.HistoryStore
-	Success       *storage.SuccessStore
-	DirStatus     *storage.DirStatusStore
-	MarkDirty     func()
-	OnUpload      func(ctx context.Context, local, remotePath string, size int64) bool
-	RecordSuccess func(remotePath, name string, size int64)
-	Broadcast     func(typ string, payload any)
+	SafeBaseDir string
+	// SafeBaseDirFunc 动态返回远端安全前缀（热更新 remoteBasePath 时无需重启）；
+	// 为 nil 或返回空串时回落 SafeBaseDir。
+	SafeBaseDirFunc func() string
+	ConvertMP4      func() bool
+	FFmpegPath      func() string
+	HashDB          *hashstore.Store
+	History         *storage.HistoryStore
+	Success         *storage.SuccessStore
+	DirStatus       *storage.DirStatusStore
+	MarkDirty       func()
+	OnUpload        func(ctx context.Context, local, remotePath string, size int64) bool
+	RecordSuccess   func(remotePath, name string, size int64)
+	Broadcast       func(typ string, payload any)
 
 	// BeforeRemove 在删除源文件前询问调用方是否放行。
 	//
@@ -46,11 +49,33 @@ func (p *Pipeline) mayRemove(path string) bool {
 	return p.BeforeRemove(path)
 }
 
+// removeIfAllowed 删除一个本地文件，删除前先问钩子。
+//
+// 转换出来的 MP4 和被它替代的原 TS 都必须走这里：返回 false 表示文件已被
+// 调用方（高光模块）认领或正在被它读取，删掉就换来一次「No such file」白跑，
+// 后续清理由它负责。空路径直接跳过（未发生转换时没有原 TS 要收拾）。
+func (p *Pipeline) removeIfAllowed(path string) {
+	if path == "" || !p.mayRemove(path) {
+		return
+	}
+	_ = os.Remove(path)
+}
+
 // IsTS / IsArtifact re-export convert helpers.
 var (
 	IsTS       = convert.IsTS
 	IsArtifact = convert.IsArtifact
 )
+
+// effectiveSafeBaseDir 返回当前生效的远端安全上传前缀。
+func (p *Pipeline) effectiveSafeBaseDir() string {
+	if p.SafeBaseDirFunc != nil {
+		if v := p.SafeBaseDirFunc(); v != "" {
+			return v
+		}
+	}
+	return p.SafeBaseDir
+}
 
 // PreparePath 将本地绝对路径映射为远端路径。
 func (p *Pipeline) PreparePath(local, root string) (name, remotePath string, ok bool) {
@@ -59,7 +84,7 @@ func (p *Pipeline) PreparePath(local, root string) (name, remotePath string, ok 
 		return "", "", false
 	}
 	name = naming.CleanFileName(filepath.Base(rel))
-	remotePath = naming.BuildRemotePath(p.SafeBaseDir, filepath.Dir(rel), filepath.Base(rel))
+	remotePath = naming.BuildRemotePath(p.effectiveSafeBaseDir(), filepath.Dir(rel), filepath.Base(rel))
 	return name, remotePath, true
 }
 
@@ -125,18 +150,13 @@ func (p *Pipeline) HandleFile(ctx context.Context, path string, roots []string) 
 				Status:     "success(秒传)",
 			})
 		}
-		p.bumpDir(root, info.Size())
+		p.bumpDirInstant(root)
 		if p.Broadcast != nil {
 			p.Broadcast("taskDone", map[string]any{"status": "success", "size": info.Size()})
 		}
-		// 原 TS 一律删（path 已是内容等价的 MP4，留一份就够）；
-		// 只有 path 本身可能被高光认领，认领后由高光模块分析完自行清理。
-		if p.mayRemove(path) {
-			_ = os.Remove(path)
-		}
-		if originalTS != "" {
-			_ = os.Remove(originalTS)
-		}
+		// MP4 与原 TS 都要先问高光：留一份就够，但谁在读就不能抽走。
+		p.removeIfAllowed(path)
+		p.removeIfAllowed(originalTS)
 		return
 	}
 
@@ -147,20 +167,30 @@ func (p *Pipeline) HandleFile(ctx context.Context, path string, roots []string) 
 	if p.HashDB != nil {
 		p.HashDB.Save(hash)
 	}
-	// 同秒传分支：原 TS 直接删，path 需先问过高光是否认领。
-	if p.mayRemove(path) {
-		_ = os.Remove(path)
-	}
-	if originalTS != "" {
-		_ = os.Remove(originalTS)
-	}
+	// 同秒传分支：MP4 与原 TS 都先问过高光再删。
+	p.removeIfAllowed(path)
+	p.removeIfAllowed(originalTS)
 	if p.RecordSuccess != nil {
 		p.RecordSuccess(remotePath, name, info.Size())
 	}
-	p.bumpDir(root, info.Size())
+	p.bumpDirUploaded(root, info.Size())
 }
 
-func (p *Pipeline) bumpDir(root string, size int64) {
+// bumpDirUploaded 真实上传完成：回收 Pending 名额，并累计该目录的
+// UploadedFiles/UploadedSize —— 这一份流量是新产生的，理应计入。
+func (p *Pipeline) bumpDirUploaded(root string, size int64) {
+	p.completeInRoot(root, true, size)
+}
+
+// bumpDirInstant 秒传完成：远端已有同哈希内容，本次没有产生新流量，
+// 且这份体积在当年真实上传时已经计过账 —— 只回收 Pending 名额，
+// 不再重复累计。否则源文件一旦滞留（删源失败、高光认领），每轮扫描
+// 都会把同一份体积原价再灌一遍（线上曾由此滚出 11.5TB 虚高累计）。
+func (p *Pipeline) bumpDirInstant(root string) {
+	p.completeInRoot(root, false, 0)
+}
+
+func (p *Pipeline) completeInRoot(root string, countUpload bool, size int64) {
 	if p.DirStatus == nil {
 		return
 	}
@@ -169,8 +199,10 @@ func (p *Pipeline) bumpDir(root string, size int64) {
 		if ds.PendingFiles > 0 {
 			ds.PendingFiles--
 		}
-		ds.UploadedFiles++
-		ds.UploadedSize += size
+		if countUpload {
+			ds.UploadedFiles++
+			ds.UploadedSize += size
+		}
 		ds.TotalFiles = ds.PendingFiles + ds.UploadedFiles
 		ds.Mu.Unlock()
 	}

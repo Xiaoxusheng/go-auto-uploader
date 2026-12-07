@@ -11,18 +11,30 @@ type Routes struct {
 	PubKey   http.HandlerFunc
 	Exchange http.HandlerFunc
 
-	Status       http.HandlerFunc
-	LiveTasks    http.HandlerFunc
-	History      http.HandlerFunc
-	Queue        http.HandlerFunc
-	DirsStatus   http.HandlerFunc
-	Config       http.HandlerFunc
-	Logs         http.HandlerFunc
-	LogsDownload http.HandlerFunc
+	Status                http.HandlerFunc
+	LiveTasks             http.HandlerFunc
+	History               http.HandlerFunc
+	Queue                 http.HandlerFunc
+	DirsStatus            http.HandlerFunc
+	Config                http.HandlerFunc
+	ConfigCheckRemotePath http.HandlerFunc
+	Logs                  http.HandlerFunc
+	LogsDownload          http.HandlerFunc
 
 	Streamers       http.HandlerFunc
 	ActiveStreamers http.HandlerFunc
 	Cookies         http.HandlerFunc
+
+	HighlightLive  http.HandlerFunc
+	HighlightThumb http.HandlerFunc
+
+	PoseTrainingSummary   http.HandlerFunc
+	PoseTrainingClips     http.HandlerFunc
+	PoseTrainingThumb     http.HandlerFunc
+	PoseTrainingLive      http.HandlerFunc
+	PoseTrainingClip      http.HandlerFunc
+	PoseTrainingApplyBest http.HandlerFunc
+	PoseTrainingAutoApply http.HandlerFunc
 
 	CtlStart, CtlPause, CtlStop, CtlRelogin, CtlRescan http.HandlerFunc
 	CtlClearFail, CtlRetryFail, CtlClearSuccess        http.HandlerFunc
@@ -57,6 +69,9 @@ func Register(mux *http.ServeMux, r Routes) {
 	mux.HandleFunc("/api/v1/control/clear-success-queue", r.CtlClearSuccess)
 	mux.HandleFunc("/api/v1/dirs/status", r.DirsStatus)
 	mux.HandleFunc("/api/v1/config", r.Config)
+	if r.ConfigCheckRemotePath != nil {
+		mux.HandleFunc("/api/v1/config/check-remote-path", r.ConfigCheckRemotePath)
+	}
 	mux.HandleFunc("/api/v1/logs", r.Logs)
 	mux.HandleFunc("/api/v1/logs/download", r.LogsDownload)
 	mux.HandleFunc("/api/v1/streamers", r.Streamers)
@@ -65,6 +80,15 @@ func Register(mux *http.ServeMux, r Routes) {
 	mux.HandleFunc("/api/v1/recorder/control", r.RecorderControl)
 	mux.HandleFunc("/api/v1/recorder/logs", r.RecorderLogs)
 	mux.HandleFunc("/api/v1/cookies", r.Cookies)
+	mux.HandleFunc("/api/v1/highlight/live", r.HighlightLive)
+	mux.HandleFunc("/api/v1/highlight/thumb", r.HighlightThumb)
+	mux.HandleFunc("/api/v1/pose_training/summary", r.PoseTrainingSummary)
+	mux.HandleFunc("/api/v1/pose_training/clips", r.PoseTrainingClips)
+	mux.HandleFunc("/api/v1/pose_training/thumb", r.PoseTrainingThumb)
+	mux.HandleFunc("/api/v1/pose_training/live", r.PoseTrainingLive)
+	mux.HandleFunc("/api/v1/pose_training/clip", r.PoseTrainingClip)
+	mux.HandleFunc("/api/v1/pose_training/apply_best", r.PoseTrainingApplyBest)
+	mux.HandleFunc("/api/v1/pose_training/auto_apply", r.PoseTrainingAutoApply)
 	mux.HandleFunc("/ws/live", r.WebSocket)
 	if r.Extra != nil {
 		r.Extra(mux)

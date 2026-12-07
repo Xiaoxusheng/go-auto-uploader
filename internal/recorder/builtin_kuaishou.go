@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -88,22 +89,35 @@ func kuaishouCookie() string {
 	return "did=" + kuaishouGetDeviceID() + "; didv=" + fmt.Sprint(time.Now().UnixMilli()) + "; kpn=KUAISHOU"
 }
 
-// kuaishouThrottle 全局串行化并保证最小间隔，返回本次请求应使用的 cookie
-func kuaishouThrottle() {
-	kuaishouFetchMu.Lock()
-	defer kuaishouFetchMu.Unlock()
-	if wait := kuaishouMinFetchGap - time.Since(kuaishouLastFetch); wait > 0 {
-		time.Sleep(wait)
+// kuaishouThrottle 全局节流与风控退避：先在锁内预约下一次允许发请求的时刻，
+// 释放锁后再按 ctx 可取消地等待，避免风控 5 分钟冷却时持锁堵死全部房间且无法优雅停机。
+func kuaishouThrottle(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	kuaishouLastFetch = time.Now()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	// 风控冷却期：全局挂起（不占锁语义问题——这里持锁睡，天然串行所有快手探测）
+	kuaishouFetchMu.Lock()
+	now := time.Now()
+	slot := kuaishouLastFetch.Add(kuaishouMinFetchGap)
+	if slot.Before(now) {
+		slot = now
+	}
 	kuaishouRiskMu.Lock()
 	hold := kuaishouRiskHoldUntil
 	kuaishouRiskMu.Unlock()
-	if wait := time.Until(hold); wait > 0 {
-		time.Sleep(wait)
+	if hold.After(slot) {
+		slot = hold
 	}
+	kuaishouLastFetch = slot
+	kuaishouFetchMu.Unlock()
+
+	if wait := time.Until(slot); wait > 0 {
+		return sleepWithContext(ctx, wait)
+	}
+	return nil
 }
 
 // kuaishouNormalizeRoomID 兼容误粘贴的整链与带 .html 后缀的房间 ID
@@ -121,18 +135,24 @@ func kuaishouNormalizeRoomID(roomID string) string {
 // GetStreamURL 解析快手直播间：主路径走 PC 网页 SSR（开播时服务端直接注入
 // liveStream 数据，无需签名），被风控/网络失败时回退 App 分享 H5 接口。
 // 返回值约定与其它平台一致：url 为空且 err 为 nil 表示未开播。
-func (k *KuaishouBuiltinPlatform) GetStreamURL(roomID string, quality string) (string, string, string, error) {
+func (k *KuaishouBuiltinPlatform) GetStreamURL(ctx context.Context, roomID string, quality string) (string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	roomID = kuaishouNormalizeRoomID(roomID)
 	if roomID == "" {
 		return "", "", "", fmt.Errorf("快手房间号为空")
 	}
 
-	pageURL, pageName, pageAvatar, pageErr := k.fetchViaWebPage(roomID, quality)
+	pageURL, pageName, pageAvatar, pageErr := k.fetchViaWebPage(ctx, roomID, quality)
 	if pageErr == nil {
 		return pageURL, pageName, pageAvatar, nil
 	}
+	if ctx.Err() != nil {
+		return "", pageName, pageAvatar, ctx.Err()
+	}
 
-	apiURL, apiName, apiAvatar, apiErr := k.fetchViaByUserAPI(roomID, quality)
+	apiURL, apiName, apiAvatar, apiErr := k.fetchViaByUserAPI(ctx, roomID, quality)
 	if apiErr == nil {
 		return apiURL, apiName, apiAvatar, nil
 	}
@@ -163,6 +183,7 @@ type ksPlayItem struct {
 
 type ksLiveStream struct {
 	Living   bool            `json:"living"`
+	Caption  string          `json:"caption"`
 	Poster   string          `json:"poster"`
 	PlayUrls json.RawMessage `json:"playUrls"`
 }
@@ -187,10 +208,12 @@ type ksRepresentation struct {
 // fetchViaWebPage 拉取 PC 直播间页并解析 __INITIAL_STATE__。
 // 页面仅在开播时由服务端注入完整 liveStream；未开播返回空 url 且不报错；
 // 服务端限频会落在 errorType 里（"请求过快，请稍后重试"），必须当作瞬时错误而非未开播。
-func (k *KuaishouBuiltinPlatform) fetchViaWebPage(roomID string, quality string) (string, string, string, error) {
-	kuaishouThrottle()
+func (k *KuaishouBuiltinPlatform) fetchViaWebPage(ctx context.Context, roomID string, quality string) (string, string, string, error) {
+	if err := kuaishouThrottle(ctx); err != nil {
+		return "", "", "", err
+	}
 
-	req, err := http.NewRequest("GET", "https://live.kuaishou.com/u/"+url.PathEscape(roomID), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://live.kuaishou.com/u/"+url.PathEscape(roomID), nil)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -211,7 +234,7 @@ func (k *KuaishouBuiltinPlatform) fetchViaWebPage(roomID string, quality string)
 		return "", "", "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", "", "", err
 	}
@@ -246,6 +269,9 @@ func (k *KuaishouBuiltinPlatform) fetchViaWebPage(roomID string, quality string)
 		}
 		if !item.IsLiving && !item.LiveStream.Living {
 			continue
+		}
+		if title := strings.TrimSpace(item.LiveStream.Caption); title != "" {
+			setLiveTitle("Kuaishou_"+roomID, title)
 		}
 		streamURL := kuaishouPickRepresentation(parseKuaishouPlayUrls(item.LiveStream.PlayUrls), quality)
 		if streamURL == "" {
@@ -527,11 +553,13 @@ func (g ksResolutionGroup) first() string {
 
 // fetchViaByUserAPI 走 App 分享落地页同款接口，兜住网页端 SSR 抖动。
 // 该接口风控较严：成功与否不保证，失败即返回错误交由上层汇总。
-func (k *KuaishouBuiltinPlatform) fetchViaByUserAPI(roomID string, quality string) (string, string, string, error) {
-	kuaishouThrottle()
+func (k *KuaishouBuiltinPlatform) fetchViaByUserAPI(ctx context.Context, roomID string, quality string) (string, string, string, error) {
+	if err := kuaishouThrottle(ctx); err != nil {
+		return "", "", "", err
+	}
 
 	payload := `{"source":5,"eid":"` + roomID + `","shareMethod":"card","clientType":"WEB_OUTSIDE_SHARE_H5"}`
-	req, err := http.NewRequest("POST", "https://livev.m.chenzhongtech.com/rest/k/live/byUser?kpn=GAME_ZONE&captchaToken=", strings.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://livev.m.chenzhongtech.com/rest/k/live/byUser?kpn=GAME_ZONE&captchaToken=", strings.NewReader(payload))
 	if err != nil {
 		return "", "", "", err
 	}
@@ -546,7 +574,7 @@ func (k *KuaishouBuiltinPlatform) fetchViaByUserAPI(roomID string, quality strin
 		return "", "", "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return "", "", "", err
 	}

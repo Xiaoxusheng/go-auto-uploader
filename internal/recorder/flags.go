@@ -35,6 +35,12 @@ type TaskFlags struct {
 	// HighlightOnly 为该主播「只上传高光」三态：0=跟随全局，1=只传高光（原片不上传），
 	// 2=原片与高光都传；名单行内写作 只传高光:1 / 只传高光:0。
 	HighlightOnly int
+	// TitleBlock 单主播专属标题黑名单关键词（竖线 | 分隔，与全局黑名单合并生效）；
+	// 名单行内写作 过滤词:带货|挂机。
+	TitleBlock string
+	// Danmaku 单主播轻量弹幕录制三态：0=跟随全局，1=强制开，2=强制关；
+	// 名单行内写作 弹幕:1 / 弹幕:0。
+	Danmaku int
 }
 
 // 全局画质档位：与各平台解析器的就近降档逻辑及引擎设置下拉保持一致。
@@ -122,7 +128,8 @@ func StripFlagSuffixes(line string) string {
 			strings.HasPrefix(tail, "截图间隔:") || strings.HasPrefix(tail, "水印:") ||
 			strings.HasPrefix(tail, "画质:") || strings.HasPrefix(tail, "录制时长:") ||
 			strings.HasPrefix(tail, "切片:") || strings.HasPrefix(tail, "时段:") ||
-			strings.HasPrefix(tail, "高光:") || strings.HasPrefix(tail, "只传高光:") {
+			strings.HasPrefix(tail, "高光:") || strings.HasPrefix(tail, "只传高光:") ||
+			strings.HasPrefix(tail, "过滤词:") || strings.HasPrefix(tail, "弹幕:") {
 			line = strings.TrimSpace(line[:idx])
 			continue
 		}
@@ -190,6 +197,16 @@ func ParseFlagsFromLine(line string) TaskFlags {
 				flags.HighlightOnly = 1
 			case "0":
 				flags.HighlightOnly = 2
+			}
+		} else if strings.HasPrefix(part, "过滤词:") {
+			flags.TitleBlock = normalizeTitleBlock(strings.TrimPrefix(part, "过滤词:"))
+		} else if strings.HasPrefix(part, "弹幕:") {
+			v := strings.TrimSpace(strings.TrimPrefix(part, "弹幕:"))
+			switch v {
+			case "1":
+				flags.Danmaku = 1
+			case "0":
+				flags.Danmaku = 2
 			}
 		}
 	}
@@ -318,5 +335,65 @@ func RebuildLineWithFlags(trimmedLine string, flags TaskFlags) string {
 	if flags.HighlightOnly == 1 || flags.HighlightOnly == 2 {
 		out += fmt.Sprintf(",只传高光:%d", flags.HighlightOnly%2)
 	}
+	// 单主播标题过滤词（已归一为 | 分隔，不含逗号，不破坏名单行结构）
+	if tb := normalizeTitleBlock(flags.TitleBlock); tb != "" {
+		out += ",过滤词:" + tb
+	}
+	// 单主播弹幕录制三态：0=跟随全局不写，1→弹幕:1，2→弹幕:0
+	if flags.Danmaku == 1 || flags.Danmaku == 2 {
+		out += fmt.Sprintf(",弹幕:%d", flags.Danmaku%2)
+	}
 	return prefix + out
+}
+
+// splitBlockKeywords 拆分关键词串，兼容逗号、中文逗号、竖线、分号与换行分隔。
+func splitBlockKeywords(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == '|' || r == ';' || r == '；' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		lk := strings.ToLower(f)
+		if seen[lk] {
+			continue
+		}
+		seen[lk] = true
+		out = append(out, f)
+	}
+	return out
+}
+
+// normalizeTitleBlock 将单主播过滤词归一为以 "|" 连接的紧凑形式，避免逗号破坏 builtin_urls.txt 行解析。
+func normalizeTitleBlock(raw string) string {
+	kws := splitBlockKeywords(raw)
+	if len(kws) == 0 {
+		return ""
+	}
+	return strings.Join(kws, "|")
+}
+
+// matchBlockedTitle 判断直播间标题是否命中全局或单主播标题黑名单（大小写不敏感子串匹配）。
+// 标题为空时放行（不误杀无标题接口或暂未拿到标题的场景）。
+func matchBlockedTitle(title, globalKeywords, taskKeywords string) (matched string, blocked bool) {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		return "", false
+	}
+	lt := strings.ToLower(t)
+	for _, src := range []string{taskKeywords, globalKeywords} {
+		for _, kw := range splitBlockKeywords(src) {
+			if strings.Contains(lt, strings.ToLower(kw)) {
+				return kw, true
+			}
+		}
+	}
+	return "", false
 }

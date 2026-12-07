@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,14 +16,28 @@ import (
 
 type SoopBuiltinPlatform struct{}
 
+type soopParsedPreset struct {
+	Name string
+	Res  int
+	BPS  int
+}
+
+var (
+	soopBroadNoRe = regexp.MustCompile(`window\.nBroadNo\s*=\s*(\d+|null);`)
+	soopBjNickRe  = regexp.MustCompile(`window\.szBjNick\s*=\s*['"]((?:\\.|[^'"\\])*)['"]`)
+)
+
 // GetPlatformName 提供用于逻辑判断及配置索引的 Soop 平台名标识
 func (s *SoopBuiltinPlatform) GetPlatformName() string { return "Soop" }
 
 // GetStreamURL 请求外网 Soop (AfreecaTV) PC端核心播放接口完成高强度的 CDN 画质授权防爬突破
-func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (string, string, string, error) {
+func (s *SoopBuiltinPlatform) GetStreamURL(ctx context.Context, roomID string, quality string) (string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// 1. 获取页面元信息 (BroadNo, AnchorName等) 并触发第一次 Cookie 鉴权
 	pageUrl := fmt.Sprintf("https://play.sooplive.com/%s", roomID)
-	reqPage, err := http.NewRequest("GET", pageUrl, nil)
+	reqPage, err := http.NewRequestWithContext(ctx, "GET", pageUrl, nil)
 	if err != nil {
 		return "", roomID, "", err
 	}
@@ -36,21 +51,20 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 		reqPage.Header.Set("Cookie", myCookie)
 	}
 
-	respPage, err := builtinHTTPClient.Do(reqPage)
+	respPage, err := overseasHTTPClient.Do(reqPage)
 	if err != nil {
 		return "", roomID, "", err
 	}
 	defer respPage.Body.Close()
 
-	bodyPage, err := io.ReadAll(respPage.Body)
+	bodyPage, err := io.ReadAll(io.LimitReader(respPage.Body, 4<<20))
 	if err != nil {
 		return "", roomID, "", err
 	}
 	htmlStr := string(bodyPage)
 
 	// 解析 window.nBroadNo 获取有效且动态更新的直播场次号
-	reBroadNo := regexp.MustCompile(`window\.nBroadNo\s*=\s*(\d+|null);`)
-	broadNoMatch := reBroadNo.FindStringSubmatch(htmlStr)
+	broadNoMatch := soopBroadNoRe.FindStringSubmatch(htmlStr)
 	if len(broadNoMatch) < 2 || broadNoMatch[1] == "null" {
 		// 未开播（页面明确响应 null）
 		return "", roomID, "", nil
@@ -59,8 +73,7 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 
 	// 提取名字：解密页面 JS 转义的主播名称
 	anchorName := roomID
-	reBjNick := regexp.MustCompile(`window\.szBjNick\s*=\s*['"]((?:\\.|[^'"\\])*)['"]`)
-	if m := reBjNick.FindStringSubmatch(htmlStr); len(m) >= 2 {
+	if m := soopBjNickRe.FindStringSubmatch(htmlStr); len(m) >= 2 {
 		anchorName = fmt.Sprintf("%s-%s", s.decodeEscapedString(m[1]), roomID)
 	}
 
@@ -76,7 +89,7 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 	formLive.Set("pwd", "")
 	formLive.Set("from_api", "0")
 
-	reqLive, err := http.NewRequest("POST", apiURL, strings.NewReader(formLive.Encode()))
+	reqLive, err := http.NewRequestWithContext(ctx, "POST", apiURL, strings.NewReader(formLive.Encode()))
 	if err != nil {
 		return "", anchorName, "", err
 	}
@@ -88,19 +101,20 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 		reqLive.Header.Set("Cookie", myCookie)
 	}
 
-	respLive, err := builtinHTTPClient.Do(reqLive)
+	respLive, err := overseasHTTPClient.Do(reqLive)
 	if err != nil {
 		return "", anchorName, "", err
 	}
 	defer respLive.Body.Close()
 
-	bodyLive, _ := io.ReadAll(respLive.Body)
+	bodyLive, _ := io.ReadAll(io.LimitReader(respLive.Body, 2<<20))
 
 	// ✨ 高容错架构：采用 json.RawMessage 逃避类型审查，针对 label_resolution 这个忽而是数字忽而是字符串的风控节点实施降维打击
 	type SoopChannelResp struct {
 		Channel struct {
 			Result     int    `json:"RESULT"`
 			Bno        string `json:"BNO"`
+			Title      string `json:"TITLE"`
 			Rmd        string `json:"RMD"`
 			Cdn        string `json:"CDN"`
 			Bpwd       string `json:"BPWD"`
@@ -130,23 +144,21 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 	if liveRes.Channel.Bpwd == "Y" {
 		return "", anchorName, "", fmt.Errorf("房间已开启密码保护，无法录制")
 	}
+	if title := strings.TrimSpace(liveRes.Channel.Title); title != "" {
+		setLiveTitle("Soop_"+roomID, title)
+	}
 
 	// ----------------------------------------------------
-	// 🌟 全新画质权重排序器 (对齐官方的高可用流分配策略)
+	// 🌟 画质权重排序器（与系统 uhd/hd/sd 画质代码对齐）
 	// ----------------------------------------------------
-	type SoopParsedPreset struct {
-		Name string
-		Res  int
-		BPS  int
-	}
-	var parsedPresets []SoopParsedPreset
+	var parsedPresets []soopParsedPreset
 
 	for _, p := range liveRes.Channel.ViewPreset {
 		if strings.EqualFold(p.Name, "auto") {
 			continue // 排除假画质
 		}
 		resVal := s.parseInterfaceToInt(p.LabelResolution)
-		parsedPresets = append(parsedPresets, SoopParsedPreset{
+		parsedPresets = append(parsedPresets, soopParsedPreset{
 			Name: p.Name,
 			Res:  resVal,
 			BPS:  p.BPS,
@@ -165,19 +177,7 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 		return "", anchorName, "", fmt.Errorf("没有捕获到任何可用画质流")
 	}
 
-	// 根据用户期待画质，智能匹配对应档位；找不到则默认采用头部最高画质作为无损回退
-	targetQuality := parsedPresets[0].Name
-	if quality == "original" {
-		targetQuality = parsedPresets[0].Name
-	} else {
-		// 模拟用户对 hd 或 sd 的降级诉求查找
-		for _, p := range parsedPresets {
-			if strings.Contains(strings.ToLower(p.Name), quality) {
-				targetQuality = p.Name
-				break
-			}
-		}
-	}
+	targetQuality := soopPickPreset(parsedPresets, quality)
 
 	// 3. 申请 AID (type=aid) 构建安全分发的访问鉴权
 	formAid := url.Values{}
@@ -191,7 +191,10 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 	formAid.Set("quality", targetQuality)
 	formAid.Set("from_api", "0")
 
-	reqAid, _ := http.NewRequest("POST", apiURL, strings.NewReader(formAid.Encode()))
+	reqAid, err := http.NewRequestWithContext(ctx, "POST", apiURL, strings.NewReader(formAid.Encode()))
+	if err != nil {
+		return "", anchorName, "", err
+	}
 	reqAid.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	reqAid.Header.Set("User-Agent", globalUa)
 	reqAid.Header.Set("Origin", "https://play.sooplive.com")
@@ -200,13 +203,13 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 		reqAid.Header.Set("Cookie", myCookie)
 	}
 
-	respAid, err := builtinHTTPClient.Do(reqAid)
+	respAid, err := overseasHTTPClient.Do(reqAid)
 	if err != nil {
 		return "", anchorName, "", err
 	}
 	defer respAid.Body.Close()
 
-	bodyAid, _ := io.ReadAll(respAid.Body)
+	bodyAid, _ := io.ReadAll(io.LimitReader(respAid.Body, 2<<20))
 	var aidRes SoopChannelResp
 	if err := json.Unmarshal(bodyAid, &aidRes); err != nil {
 		return "", anchorName, "", fmt.Errorf("解析 aid 接口 JSON 失败: %v", err)
@@ -231,7 +234,11 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 
 	// ✨ 核心强化：增加 3 次底层网络退避重试，专门抵挡 EOF TCP 重置断开
 	for attempt := 1; attempt <= 3; attempt++ {
-		reqView, _ := http.NewRequest("GET", viewURLReq, nil)
+		reqView, err := http.NewRequestWithContext(ctx, "GET", viewURLReq, nil)
+		if err != nil {
+			viewFetchErr = err
+			break
+		}
 		// 补全所有特征，让其伪装成真正的合法 Chrome 环境请求
 		reqView.Header.Set("User-Agent", globalUa)
 		reqView.Header.Set("Accept", "application/json, text/plain, */*")
@@ -243,18 +250,24 @@ func (s *SoopBuiltinPlatform) GetStreamURL(roomID string, quality string) (strin
 			reqView.Header.Set("Cookie", myCookie)
 		}
 
-		respView, err := builtinHTTPClient.Do(reqView)
+		respView, err := overseasHTTPClient.Do(reqView)
 		if err == nil {
-			bodyView, _ = io.ReadAll(respView.Body)
+			bodyView, _ = io.ReadAll(io.LimitReader(respView.Body, 2<<20))
 			respView.Body.Close()
 			viewFetchErr = nil
 			break // 成功则直接跳出重试环
 		}
 
 		viewFetchErr = err
+		if ctx.Err() != nil {
+			break
+		}
 		if strings.Contains(err.Error(), "EOF") || strings.Contains(err.Error(), "reset") {
-			// 发生 EOF 断连时，休眠 500ms * 尝试次数 进行退避重试
-			time.Sleep(time.Duration(500*attempt) * time.Millisecond)
+			// 发生 EOF 断连时，可取消退避重试
+			if serr := sleepWithContext(ctx, time.Duration(500*attempt)*time.Millisecond); serr != nil {
+				viewFetchErr = serr
+				break
+			}
 			continue
 		}
 		break // 非网络强行掐断错误直接抛出不重试
@@ -331,6 +344,40 @@ func (s *SoopBuiltinPlatform) mapSoopCDNType(cdn string) string {
 // buildSoopBroadKey 完全对齐目标架构签名组装器，组装给调度系统的校验凭证
 func (s *SoopBuiltinPlatform) buildSoopBroadKey(broadNo, quality string) string {
 	return fmt.Sprintf("%s-common-%s-hls", broadNo, quality)
+}
+
+// soopPickPreset 将系统统一画质代码（uhd / hd / sd）映射到 SOOP 已降序排列的画质列表：
+// uhd / original → 最高档；sd → 最低档；hd → 精确名 "hd" 优先，其次中位档（避免 "hd4k" 被模糊子串误命中）。
+func soopPickPreset(sortedPresets []soopParsedPreset, quality string) string {
+	if len(sortedPresets) == 0 {
+		return ""
+	}
+	q := strings.ToLower(strings.TrimSpace(quality))
+	switch q {
+	case "", "uhd", "original":
+		return sortedPresets[0].Name
+	case "sd":
+		for _, p := range sortedPresets {
+			if strings.EqualFold(p.Name, "sd") {
+				return p.Name
+			}
+		}
+		return sortedPresets[len(sortedPresets)-1].Name
+	case "hd":
+		for _, p := range sortedPresets {
+			if strings.EqualFold(p.Name, "hd") {
+				return p.Name
+			}
+		}
+		return sortedPresets[len(sortedPresets)/2].Name
+	default:
+		for _, p := range sortedPresets {
+			if strings.EqualFold(p.Name, q) {
+				return p.Name
+			}
+		}
+		return sortedPresets[0].Name
+	}
 }
 
 // apiProxyImage 设置本地反代接口转发获取直播封面图并伪造请求头，穿透部分平台的防盗链拦截限制

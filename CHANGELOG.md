@@ -1,5 +1,107 @@
 # 📝 Go Auto Uploader 迭代更新日志 (Changelog)
 
+### [v2.6.0] - 2026-12-07 (OpenList Custom Root, Danmaku XML/ASS & Recorder Hardening)
+
+#### ☁️ 自定义 OpenList 远端上传根目录（Fixes #3）
+* **解除 `/home` 固定前缀**：新增 `config.json` 字段 `remoteBasePath` 与启动参数 `-remote-base`（默认 `/home`，100% 兼容存量配置），支持任意 OpenList 存储挂载路径（如 `/百度网盘`、`/115网盘`、`/OneDrive`、`/` 等），自动归一化反斜杠与尾斜杠并规避重复拼接 `_safe_uploads`。
+* **全链路热生效**：`uploader.Pipeline` 支持动态读取 `SafeBaseDirFunc`，录像、截图、高光与弹幕均走同一路径生成入口，在 Web 后台修改后立即生效无需重启。
+* **路径预检与明确报错**：新增 OpenList `/api/fs/get` 路径探测与 `/api/v1/config/check-remote-path` 接口；Web「设置 → 上传与引擎 → 引擎对接」新增「远端上传根目录」输入框、实时上传前缀预览与一键「检测路径」按钮；上传遇 `storage not found` 时日志与告警自动给出可执行的排查指引。
+
+#### 💬 轻量弹幕旁路录制、自动 ASS 滚动字幕与高光三因子融合
+* **纯 Go 零新依赖弹幕引擎（`internal/danmaku`）**：支持抖音（`/webcast/im/fetch/`，复用内置 `a_bogus` + Protobuf + gzip，免外挂签名服务）、B 站（WS zlib 多包解包）与 Twitch（匿名 IRC WS，复用海外代理），旁路完全解耦，异常自动退避绝不影响主录制。
+* **同名 `.xml` + 自动 `.ass` 滚动弹幕字幕**：按分片对齐落盘标准 B 站格式 `.xml`，分片切换或停录时纯 Go 毫秒级自动生成同名 `.ass` 滚动弹幕字幕（自动探测横/竖屏分辨率归一化画布、防重叠分轨算法、顶部安全区不遮挡主体、UTF-8 BOM 兼容 Windows PotPlayer / VLC / mpv / Infuse / Kodi）。
+* **上传策略与高光融合**：新增全局开关 `danmaku_enable` / `danmaku_upload`、单主播三态控制（跟随全局 / 强制开启 / 强制关闭）与实收弹幕计数；`highlight_danmaku_weight`（默认 `0`，保持既有双因子基线不变）支持将弹幕爆发密度作为高光切片第三因子融合打分。
+
+#### 🎯 直播标题关键词过滤与录制引擎 7×24 加固
+* **直播标题抓取与关键词黑名单**：补全 B 站开播标题抓取，支持全局 `title_block_keywords` 与单主播专属过滤词（如 `回放,带货,挂机,睡觉`），命中时状态置为「标题已过滤」跳过不录，标题变化后自动恢复。
+* **7×24 稳定性与可观测性**：修复 `.flaw` 坏分片隔离与清理、花屏重录误报下播、目录体积 30s 缓存、`builtin_urls.txt` 原子写与 `flawTick` 防重入；新增假死流/零增长看门狗、录制中磁盘溢出切盘与 1GB 红线、海外平台代理 `overseas_proxy`、Cookie 更新即时复检、`probe_now` / `cut_now` 快捷指令及实时码率 / 标题 / 自愈统计展示，并修复控制台 WS `builtinTasks` 原地合并遗漏字段的问题。
+
+#### 🚀 标准化发版流程
+* 新增跨平台 SemVer 发版脚本 [`scripts/release.ps1`](scripts/release.ps1) / [`scripts/release.sh`](scripts/release.sh) 与发版规范 [`docs/release.md`](docs/release.md)，自动执行版本校验、隐私扫描、全量单测、跨平台构建、附注 Tag 与推送。
+
+### [v2.5.11] - 2026-11-09 (Highlight Throughput Fixes & Publish Feature Removal)
+
+#### 🔧 高光分析产能修复（2026-11-08 线上实测后动手，已部署生产服务器）
+* **同一份录像不再分析两遍**：TS→MP4 封装会把切片换个名字，而分析状态按完整路径记账，于是 `.ts` 一遍、`.mp4` 一遍（线上状态文件 5,861 条里 839 组成双）。状态键改为「去扩展名的切片标识」，历史数据载入时自动折叠（实测 5,867 → 5,027 条），今日统计也不再重复计数。
+* **扫描不再碰转换残壳**：已有同名 `.mp4` 的 `.ts` 直接跳过 —— 它马上会被上传流程删掉，去解一遍只是白跑解码或换来一次失败。
+* **删原 TS 前先问高光**：`Pipeline` 的 TS→MP4 分支原来无条件 `os.Remove(原TS)`，绕过删源钩子，会把正在分析的切片抽走（线上单日 35 次 `No such file` 的来源之一）。现统一走 `removeIfAllowed`。
+* **姿态门不再吃光裁切预算**：probe / 姿态门 / 裁切此前共用一条 60 分钟超时，慢门能把第一段裁切饿死（实测 `抽取第 1 段失败: context deadline exceeded`，一次白烧一个 worker 小时）。现在三段各有 25/20/15 分钟预算，门超时按「未判段放行」交回。
+* **飞行中去重按内容而非路径**：换封装后同一份录像的两条路径曾同时在两个 worker 手里、写同一个 `_highlight.mp4` 产物（一边上传一边被覆写）。去重键统一到切片标识。
+* **「只传高光」跟随单主播三态**：`shouldSkipUpload` 原来只看全局开关，而线上是「全局关 + 单主播 `高光:1`」，导致标了只传高光的主播原片照传、高光产物一个都没上传。现在按实际生效面判定；高光没接手时自动退回正常上传，不会把原片悬在半空占盘。⚠️ 副作用：只传高光主播的原片从此**真的不再上云**，本地留存受认领 TTL 与兜底清理约束。
+* **文案与文档**：磁盘告急日志改报真实阈值（原写死「低于 5GB」，实际是 `max(min_free_gb, 5)`）；`highlight_source_retention_days` 文档默认值 3 → 7（与代码一致）。
+* **最近判定缩略图恢复（2026-12-07 审查修复）**：状态键去掉扩展名后，「最近判定」给出的片名不带后缀，`HighlightThumb` 按名找源片必然 404。查找抽成 `highlightFindSource`：片名无扩展名时补试 `.ts` / `.mp4`；缩略图缓存改为先于源片存在性检查（认领片分析完即删，此前分析期间抽过的图再也取不到，与函数注释的承诺相反）。
+* **高光队列卡状态按实际生效面判定（2026-12-07 审查修复）**：`/highlight/live` 的 `enabled` 只看全局开关，线上「全局关 + 单主播 `高光:1`」下卡片显示「高光未开启」且不统计积压。改为「全局开，或缓存里有生效的目标目录」；只读缓存不触发重建，全关时不会每份快照都去 walk 主播目录。
+* **源片抽帧加 60 秒超时（2026-12-07 审查修复）**：`highlightExtractFrame` 跑在 `HighlightThumb` 的全局锁里，ffmpeg 一旦卡死，后续缩略图请求会全部挂起。
+* **审查修复的验证**：`go build` / `go vet` / `go test ./...` 全绿，Linux `CGO_ENABLED=0` 交叉编译通过；新增 3 个回归用例（`TestHighlightFindSource` / `TestHighlightSnapshotEnabledFollowsEffectiveTargets` / `TestValidateArchiveParams`）与 1 个真实 ffmpeg 门控用例 `TestHighlightThumbE2E`（需设 `HIGHLIGHT_E2E_FFMPEG`，默认跳过；覆盖按名找源片、缓存先于源片存在性、60 秒抽帧超时）。
+* **验证**：`go vet ./...` / `go test ./...` 全绿（新增 7 个回归用例）；服务器 CGO 构建通过并换装，线上实测状态文件折叠生效、残壳不再进入分析队列、正在分析的 `.ts` 在转换时没被抽走。
+
+#### 🗑 移除站内 B 站自动投稿功能
+* **删掉什么**：投稿队列与 worker（`internal/app/publish.go` 约 1000 行）、4 个 `/api/v1/bilibili/*` 接口、控制台「B站投稿」整页（侧栏入口、统计卡、配置表单、队列表格、候选/封面弹窗、`.bili-*` 样式与 10 秒轮询，`web/index.html` 净减 846 行）、只为投稿渲染标题服务的状态字段（`start_sec` / `end_sec` / `score`）与 `highlightOutputs()`，以及 README / AGENTS / 架构文档里的投稿描述。
+* **用户能感知到什么**：侧栏少一项、设置页少一节；高光产物照常进上传队列，其它功能不变。自动投稿其实早在 2026-09-27 就停了，这次是把停用的外壳拆干净。
+* **保留什么（重要）**：`internal/bilibili` 客户端包与 `config.json` 的 `bilibili` 段保留给手动 CLI `cmd/bpublish`（上传单条视频并投稿）；`handleConfig` 保存时回填该段，避免控制台点一次保存就把 CLI 凭据洗掉（已加回归用例锁住）。`builtin.cookies.bilibili` 是 B 站**录制**用的 Cookie，与投稿无关，未受影响。
+* **`cmd/bpublish` 两处修正（2026-12-07 审查修复）**：`-dry-run` 原先仍会上传封面，现在止步于登录态与参数校验；标签为空、转载缺来源、版权取值非法改为在上传前本地拦截（此前要等整个视频传完才被 B 站拒绝）。
+* **验证**：`go build ./...`（含 `cmd/bpublish`）、`go vet`、`go test ./...` 全绿；无头浏览器逐页巡检 9 个页面，`pageerror` 0、`console.error` 0，侧栏已无「B站投稿」且各页渲染正常。
+
+### [v2.5.10] - 2026-10-26 (Global Upload Rate Limit)
+
+#### 🚦 上传限速改为全服务共享配额
+* **现象**：家宽上行被上传持续打满（实测 26–32 Mbps），录制拉流、控制台和 SSH 一起变卡。服务启动参数明明是 `-rate=10`（10 MB/s），看起来在限速，实际毫无上限。
+* **根因**：限速写在 `ProgressReader.Read` 里，按**每个上传连接各自 sleep**。`-workers` 为 N 时总上限 = N × rate，10 个 worker 就是 100 MB/s；而且 10 MB/s（80 Mbps）本身就远高于线路带宽，"限制"等于没设。
+* **修复**：`internal/ratelimit` 新增共享令牌桶 `Limiter` / `WaitShared`，所有上传连接从同一个桶取配额，`-rate` 语义变为**整个进程的总上限**。等待采用预支式（锁内扣减、各自 sleep），不会同时醒来抢配额；速率切换先按旧值结算再收敛 burst，降速不会一次性放行。
+* **线上调整**：`-rate` 10 → 3（3 MB/s ≈ 24 Mbps，约等于 30 Mbps 上行的 80%），`-workers` 保持 5。
+* **实测**：两个大文件并发时各自 1.35–1.5 MB/s、合计 2.85 MB/s，与配额吻合；改动前后总上行由 26–32 Mbps 降到 24 Mbps 档。
+* **注意**：上传链路是 `uploader → openlist → 云端`（openlist 在 172.17.0.2）。限速作用在供给端，openlist 缓冲后出网仍会有短时突发；要严格卡物理层需另在 openlist 容器出口加 tc。
+* **验证**：新增 4 个单测（不限速直通 / 单连接限速 / 并发共享配额 / 降速抑制突发），`go test ./internal/ratelimit/... ./internal/app/... ./internal/remote/...` 全绿，`CGO_ENABLED=0 go build ./...` 通过；服务器 CGO 构建换装后 `:8888` 返回 200。
+
+### [v2.5.9] - 2026-10-21 (Disk Deadlock Fix & Stability)
+
+#### 💾 高光源片"只进不出"死锁（线上事故）
+* **现象**：65G 录制盘三天写满（日均 8–9G），本地堆了 26G 已上传的源片；磁盘写满后 XFS 连 inode 都分配不出来，ffmpeg `Failed to open segment ... No space left on device`，录制全线失败。上传链路本身没有故障（`[UPLOAD][DONE]` 正常），坏在**源片永远不删**。
+* **根因一：认领时间被每轮扫描刷新**。`highlightClaim` 每次调用都 `Store(time.Now())`，而上传扫描每 2 分钟就会扫到同一文件 —— 2 小时的 `highlightClaimTTL` 被无限续期，`highlightReapStaleClaims` 一次都没触发过。改为 `LoadOrStore`，首次认领时刻不可变。
+* **根因二：失败次数没有硬上限**。线上坏片 `attempts=306 / rounds=0`，而"真定论"只认 `rounds >= 3`，于是永远不算定论、源片永远不释放。新增 `highlightEntry.Total`（跨轮不清零）与累计 12 次硬上限，`highlightConcluded` / `highlightCanRetry` 同步判定。
+* **根因三：损坏文件被反复重试**。缺 `moov` 的 mp4 重试多少次都一样，单片白跑 300+ 次 ffmpeg。新增 `highlightPermanentFailure` 识别 `moov atom not found` / `Invalid data found` / `could not find codec parameters`，**一次判死**（直接推到轮数上限）。
+* **根因四：磁盘告急时高光不让路**。新增 `highlightDiskTight()`（阈值 = `max(min_free_gb, 5GB)`）：告急时 `highlightClaim` 直接放行删源，回收 TTL 从 2 小时压到 10 分钟。取舍明确 —— **盘满时高光主动让路保录制，空间恢复后自动恢复**。
+* **回归测试**：新增 5 个用例（认领时间不被刷新 / 告急让路 / 短 TTL 回收 / 累计失败定论 / 坏片一次判死），`go test ./...` 全绿。
+* **现场处置**：清理 Go 模块缓存、旧部署备份与断流残片，可用空间 20K → 11G；`save_path_fallbacks` 指向 `/opt/rec_fallback`、`min_free_gb=10`，新录制在空间紧张时自动切盘。
+
+#### 🛠 稳定性修复
+* **WebSocket 客户端通道竞态**：Hub 广播、慢客户端踢除、Unregister 三处可能同时操作 `send`，裸 `close` + 裸 `send` 会触发 `close of closed channel` / `send on closed channel`，而 `Hub.Run` 没有 recover，等于进程级 panic。改为 `sendMu + closed + closeOnce`，投递与关闭判定同锁内完成，关闭幂等。
+* **持久化协程上下文竞态**：`AppCtx` 原先在 `manageWorkers` 协程里赋值，`dirStatusPersistLoop` / `successLogPersistLoop` 在另一协程读取；调度顺序不定时拿到 nil，stop 通道永不关闭 —— 协程泄漏且停机丢失最后一批成功记录。改为 `Run` 在启动任何依赖它的协程前同步创建。
+* **队列 pending 重复扣减**：`Queue.Drop` 在 `Dequeue` 已扣过的情况下又扣一次，暂停期间 `pending` 会被扣成负数并灌进控制台「等待任务」计数。
+
+#### 🔬 分析工具
+* **VideoMAE 特征探测（`hleval videomae-probe` / `videomae-prep`）**：为高光判定提供语义级特征通路，直接对切片抽帧跑编码器导出向量；纯 Go 构建由 `videomae_probe_nocgo.go` 提供桩，保证静态编译不受影响。
+
+#### 📚 文档
+* README 重写「下载即用」与最新功能（花屏检测、存储护栏、死锁修复、日志分页），修正 `pose-gate` 分支说明与训练触发方式（已改为手动/定时）。
+* `docs/configuration.md` 补充 `builtin` 段完整字段表（落盘/存储护栏、花屏检测、高光与姿态门）。
+
+---
+
+### [v2.5.8] - 2026-10-09 (Chroma Flaw Detection & Auto Re-record)
+#### 🩺 画面异常检测 (Chroma Flaw Detection)
+* **花屏（色度丢失）检测与自动重录 (`internal/recorder/builtin_flaw.go`)**：录制走 `-c:v copy` 直通落盘，ffmpeg 全程**不解码视频**——上游推流端编码异常或网络丢包导致参考帧缺失时，坏数据被原样写进 `.ts`，**ffmpeg 不报任何错**，播放时表现为整块绿/紫/粉色度丢失（俗称花屏），整段录像报废。新增检测协程：周期性从当前分片**尾部读 12MB** 交 ffmpeg 抽帧（`fps=1,scale=64:36,rawvideo`），取最靠近文件尾部的 3 帧统计「异常纯色像素占比」——正常画面几乎不可能整帧纯色，而色度丢失恰好就是整帧纯色。实测标定：正常直播 0.000 / 绿幕直播间（20% 人物）0.792 / 整屏绿屏 1.000，阈值 0.9 可将三者完全分开。
+* **命中后的动作**：`log` 仅记录日志（不改动文件）；`restart` 立即向 ffmpeg 发送优雅收尾并**重新拉流**（复用配置重载通道，不走 30 秒断流退避、不误报下播），命中分片改名 `xxx.ts.flaw` **保留**（不删除，便于排查成因；后缀非 `.ts`，不会被上传/高光/统计流程收走）。单场自动重录上限默认 3 次——上游推流端编码坏了时重连无效，必须设上限防死循环。
+* **配置项**（`builtin` 段，默认关闭）：`flaw_detect_enable` 总开关、`flaw_detect_action`（log/restart）、`flaw_detect_interval`（默认 30 秒，下限 10）、`flaw_detect_ratio`（默认 0.9）、`flaw_max_restarts`（默认 3）。开关/动作/阈值/上限**均热生效**，无需重开会话。
+* **控制台适配**：引擎设置「基础设置」新增「画面异常检测」区块，含总开关与展开后的命中动作、检测间隔、异常占比阈值、单场最多重录，并提示 `.ts.flaw` 保留语义。
+
+#### 📱 移动端适配 (Mobile)
+* **运行日志页窄屏可读性修复**：390px 下日志条目是三列 flex（时间戳 | 级别 | 消息），时间戳与级别均为 `flex-shrink: 0`（合计占 ~197px），消息列只剩 ~110px，每行仅容 8~10 个字符、完全无法阅读。≤600px 改为堆叠布局：时间戳+级别一行、消息另起一行占满宽度，条目间加虚线分隔；同时把 `word-break: break-all` 换成 `overflow-wrap: anywhere`，避免正常中文词组被硬断。
+* **添加监控输入框 placeholder 截断修复**：390px 下平台选择器（`min-width:104px`）与链接输入框并排，输入框只剩 ~244px，占位文案被截成「…按 Enter 快速添」。≤600px 让 `.qc-row` 纵向堆叠、子元素全宽。
+* **顺带修复两处 CSS 文件损坏**：`.drop-enter-active` 选择器丢失导致下拉过渡动画整条规则失效；动效段落注释的 `/*` 丢失使注释文本裸露在样式表中（可能吞掉后续规则）。
+* **高光判定卡标题断行修复**：`.card-title` 是 flex，图标 + 标题文字 + `.mini` 描述三个 item 并排需 ~406px，390px 下只有 ~326px，标题被压断成「高光判定·实时」/「队列」。窄屏改为标题独占一行、描述另起一行并对齐到标题文字。
+* **页头工具栏未占满修复**：4 个按钮并排需 ~364px，`flex-wrap` 折成 3+1，第二行只剩「批量添加」+ 右侧大片空白。窄屏改两列网格，按钮平分宽度。
+* **工具栏奇数按钮落单修复**：两列网格下奇数个按钮会落单（总览页 5 个 → 排 3 行，末行只占一格、右侧留空）。用 `:last-child:nth-child(odd) { grid-column: span 2 }` 让落单按钮跨满两列。
+* **「最近判定」日期被截断修复**：`.hlq-done-strip .dmeta` 的 `max-width: 88px` 装不下「未检出 · 09-30 22:28」（约需 100px），时间被省略号截掉。窄屏改为 `max-width: 96px` + `white-space: normal` 允许折行，实测 6 条元信息 0 条截断。
+* **任务列表主播名换行修复**：主播列宽 24%（≈115px）装不下「80px 预览图 + gap 11px + 名字」，长名字（如「闲闲饭。（孤独的羊）」）被折成两行。移动端列宽提到 42% + `.fname` 单行省略（模板已有 `:title`，悬停可看全名）。
+* 勘察方式：`_diag/mobile_probe.mjs`（**半真实环境**：复用真实的 326 行主播名单与上传历史数据、主播全部 `#` 暂停不会录制 + Edge CDP，多视口 × 多页面截图 + 水平溢出探测），覆盖 10 个页面 + 设置弹窗；390/768 两视口水平溢出均为 0，侧栏抽屉与菜单点击自动收起均正常。任务列表的真实数据状态（324 个任务、6 条最近判定）也已纳入核对。
+
+#### 🔧 其他 (Misc)
+* **`apiRecorderConfig` 白名单更新补映射**：该接口是逐字段白名单式赋值（非整体替换），新增配置项必须同步加映射，否则前端保存的字段会被**静默丢弃**（页面显示正常但后端不生效）。
+* **新增单测与集成测试**：`analyzeFlawFrame` 纯色判定、`latestBuiltinSegment` 筛选、`readTail` 边界、坏分片改名、标记与计数生命周期；以及直接驱动 `RecordStream` 拉本地限速绿屏流的**录制链路集成测试**，验证「检测命中 → 打断会话 → 坏分片标记」全链路（实测 15.5s 内完成）。
+* **修复两个 Windows 专属陷阱**：①抽帧探测中「先写满 stdin 再读 stdout」会因输出管道缓冲满而双方互等，**Windows 上表现为 `exit status 1` 且 stderr 为空**，极难排查，改为写读并发；②`os.ReadDir` 返回的 `DirEntry.Info()` 对**正在写入**的文件报 `size=0`（Linux 用 lstat 实时、不受影响），会导致正在录制的分片被大小过滤跳过、检测静默失效，改用 `os.Stat`。
+
+---
 ### [v2.5.7] - 2026-09-23 (Disk Hygiene & Source Retention)
 #### 🧹 磁盘治理 (Disk Hygiene)
 * **源片兜底清理接线上 (`highlight_source_retention_days`)**：这个配置项此前只有定义和默认值（7 天），**没有任何调用点**，等于从未生效。现由 `highlightSweepExpiredSources()` 每小时扫一遍录像根目录，删除 mtime 超过保留期的源片；显式配 `0` 或负值可关闭。它专门兜住正常路径碰不到的三类文件：**上传反复失败重试耗尽的**、**高光分析队列永远排不上队的**（`findStableClips` 按 mtime 倒序，新片永远插队，老片会饿死）、**主播已从名单移除留下的孤儿目录**。取舍与 `highlightClaimTTL` 一致：宁可漏掉一个没传出去的源片，也不让磁盘被吃满。

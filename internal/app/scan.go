@@ -29,8 +29,8 @@ func RunOnce(triggerReason string, currentDynamicInterval int) int {
 
 	currentWorkers := AppCfg().Workers
 	cfg := AppCfg()
-	currentDirs := make([]string, len(cfg.Dirs))
-	copy(currentDirs, cfg.Dirs)
+	// 存储溢出护栏：备选落盘目录并入扫描根，其中的录制文件才能被上传与清理
+	currentDirs := ScanRoots()
 	enableUpload := cfg.EnableUpload
 
 	if !IsRunning() {
@@ -74,10 +74,15 @@ func RunOnce(triggerReason string, currentDynamicInterval int) int {
 	if !enableUpload {
 		isQueuedFn = func(string) bool { return true }
 	}
+	var skipExts []string
+	if !cfg.Builtin.DanmakuUpload {
+		skipExts = []string{".xml", ".ass"}
+	}
 	var scanErrCount int32
 	scanRes := scanner.Scan(context.Background(), scanner.Options{
-		Dirs:     currentDirs,
-		IsQueued: isQueuedFn,
+		Dirs:           currentDirs,
+		SkipExtensions: skipExts,
+		IsQueued:       isQueuedFn,
 		OnFile: func(root, path string, size int64) {
 			if ds, exists := DirStatusStore.Get(root); exists {
 				_ = ds

@@ -78,3 +78,30 @@ func TestHandleFileKeepsSourceWhenClaimed(t *testing.T) {
 		t.Fatalf("未认领的文件上传后应被删除，stat err = %v", err)
 	}
 }
+
+// 转换残壳（被 MP4 取代的原 TS）也必须经钩子再删。
+//
+// 此前这里是无条件 os.Remove：高光只要在解这个 .ts，就会被抽走，
+// 换来一次「No such file or directory」的失败 + 一轮重试（线上 2026-11-08 单日 35 次）。
+func TestRemoveIfAllowedHonoursHook(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "a_001.ts")
+	drop := filepath.Join(dir, "a_002.ts")
+	for _, p := range []string{keep, drop} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &Pipeline{BeforeRemove: func(path string) bool { return path == drop }}
+
+	p.removeIfAllowed(keep)
+	p.removeIfAllowed(drop)
+	p.removeIfAllowed("") // 没发生转换时不该去动调用方的当前路径
+
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("钩子拒绝删除时文件必须保留: %v", err)
+	}
+	if _, err := os.Stat(drop); !os.IsNotExist(err) {
+		t.Fatalf("钩子放行时文件应被删除, stat err = %v", err)
+	}
+}

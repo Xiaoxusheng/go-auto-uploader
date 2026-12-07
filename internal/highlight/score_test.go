@@ -292,3 +292,37 @@ func TestTail(t *testing.T) {
 		t.Fatalf("应取末尾 4 字符，实际 %q", got)
 	}
 }
+
+func TestScoreWithDanmakuFactor(t *testing.T) {
+	s := &Series{
+		Motion:  make([]float64, 200),
+		Audio:   make([]float64, 200),
+		Danmaku: make([]float64, 200),
+	}
+	for i := range s.Motion {
+		s.Motion[i] = 10 + float64(i%2)*0.1
+		s.Audio[i] = -30
+		s.Danmaku[i] = 1
+	}
+	// 80-110s 画面平稳但弹幕爆发（如金句/整活名场面）
+	for i := 80; i < 110; i++ {
+		s.Danmaku[i] = 25
+	}
+
+	// 权重 0 时必须完全忽略弹幕（与历史双因子结果完全一致）
+	oZero := DefaultOptions()
+	oZero.MotionWeight = 1.0
+	oZero.AudioWeight = 0
+	oZero.DanmakuWeight = 0
+	if segs := Select(Score(s, oZero), oZero); len(segs) != 0 {
+		t.Fatalf("DanmakuWeight=0 不应受弹幕影响，实际检出 %+v", segs)
+	}
+
+	// 开启弹幕权重后应检出 80-110s 爆发段
+	oOn := oZero
+	oOn.DanmakuWeight = 0.8
+	segs := Select(Score(s, oOn), oOn)
+	if len(segs) != 1 || segs[0].Start > 82 || segs[0].End < 108 {
+		t.Fatalf("开启弹幕因子后应检出 80-110s 爆发段，实际 %+v", segs)
+	}
+}

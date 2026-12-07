@@ -71,4 +71,4 @@ internal/bots/           telegram + qq（经 app/recorder/status 注入）
 - [x] T3: cmd/uploader 入口 + 删除根 main/compat/webglue — acceptance: `go build ./cmd/uploader` PASS；根目录无 package main 业务文件 (covers: S2)
 - [x] T4: config/app 接线 -rate — acceptance: Rate>0 时 CurrentRate 返回该值；单测覆盖 (covers: S2)
 - [x] T5: 全量 build/test/vet + 更新 build 脚本与文档 — acceptance: 三命令 PASS；build 脚本指向 ./cmd/uploader (covers: S2)
-- [x] T6: 交叉编译部署 192.168.5.10 — acceptance: 服务 active；:8888 200 (covers: S2)
+- [x] T6: 交叉编译部署测试服务器 — acceptance: 服务 active；:8888 200 (covers: S2)

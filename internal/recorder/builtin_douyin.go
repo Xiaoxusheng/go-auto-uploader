@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +34,77 @@ var (
 	douyinReflowRe   = regexp.MustCompile(`(?:reflow|room_id(?:_str)?)/(\d+)`)
 	douyinWebRidRe   = regexp.MustCompile(`webRid\\?":\\?"(\d+)`)
 	douyinPageURLRe  = regexp.MustCompile(`(?:v\.douyin\.com|amemv\.com)`)
+	douyinCoverRe    = regexp.MustCompile(`(?s)"(?:dynamic_cover|cover|room_cover)"\s*:\s*\{[^}]*"url_list"\s*:\s*\[\s*"([^"]+)"`)
+
+	// 动态匿名 ttwid 缓存（用户未填抖音 Cookie 时使用）：24h 刷新，失败冷却 5min，
+	// 获取不到时才回退历史静态兜底值，降低所有实例共享过期匿名 Cookie 被风控的概率。
+	douyinTTWIDMu     sync.Mutex
+	douyinTTWIDVal    string
+	douyinTTWIDAt     time.Time
+	douyinTTWIDFailAt time.Time
 )
+
+const (
+	douyinTTWIDTTL          = 24 * time.Hour
+	douyinTTWIDFailCooldown = 5 * time.Minute
+	douyinFallbackTTWID     = "1%7C2iDIYVmjzMcpZ20fcaFde0VghXAA3NaNXE_SLR68IyE%7C1761045455%7Cab35197d5cfb21df6cbb2fa7ef1c9262206b062c315b9d04da746d0b37dfbc7d"
+)
+
+func douyinAnonTTWID(ctx context.Context) string {
+	douyinTTWIDMu.Lock()
+	if douyinTTWIDVal != "" && time.Since(douyinTTWIDAt) < douyinTTWIDTTL {
+		v := douyinTTWIDVal
+		douyinTTWIDMu.Unlock()
+		return v
+	}
+	if !douyinTTWIDFailAt.IsZero() && time.Since(douyinTTWIDFailAt) < douyinTTWIDFailCooldown {
+		v := douyinTTWIDVal
+		douyinTTWIDMu.Unlock()
+		if v != "" {
+			return v
+		}
+		return douyinFallbackTTWID
+	}
+	douyinTTWIDMu.Unlock()
+
+	if fetched := fetchFreshDouyinTTWID(ctx); fetched != "" {
+		douyinTTWIDMu.Lock()
+		douyinTTWIDVal = fetched
+		douyinTTWIDAt = time.Now()
+		douyinTTWIDFailAt = time.Time{}
+		douyinTTWIDMu.Unlock()
+		return fetched
+	}
+
+	douyinTTWIDMu.Lock()
+	douyinTTWIDFailAt = time.Now()
+	v := douyinTTWIDVal
+	douyinTTWIDMu.Unlock()
+	if v != "" {
+		return v
+	}
+	return douyinFallbackTTWID
+}
+
+func fetchFreshDouyinTTWID(ctx context.Context) string {
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://live.douyin.com/", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+	resp, err := builtinHTTPClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 256*1024))
+	for _, ck := range resp.Cookies() {
+		if ck.Name == "ttwid" && ck.Value != "" {
+			return ck.Value
+		}
+	}
+	return ""
+}
 
 // isDouyinRoomIDCandidate 超长纯数字（>=15 位）一般是 room_id 而非 web_rid。
 func isDouyinRoomIDCandidate(s string) bool {
@@ -50,10 +122,14 @@ func resolveDouyinWebRid(roomID string) string {
 		return rid
 	}
 	if e, ok := douyinWebRidCache.Load(rid); ok {
-		if w := e.(douyinRidEntry).webRid; w != "" {
-			return w
+		entry := e.(douyinRidEntry)
+		if entry.webRid != "" {
+			return entry.webRid
 		}
-		return rid
+		// 失败占位到期后允许重新换算（兑现 10 分钟重试约定）
+		if time.Since(entry.resolvedAt) <= douyinWebRidRefreshInterval {
+			return rid
+		}
 	}
 	if !douyinPageURLRe.MatchString(rid) && !douyinLiveURLRe.MatchString(rid) &&
 		!douyinRootLiveRe.MatchString(rid) && !isDouyinRoomIDCandidate(rid) {
@@ -125,7 +201,14 @@ func shouldRefreshDouyinWebRid(origRoomID, currentRid string) bool {
 
 // douyinFetchBody 带 UA 拉取页面，返回最终重定向 URL 与响应体。
 func douyinFetchBody(rawURL string) (string, []byte, error) {
-	req, err := http.NewRequest("GET", rawURL, nil)
+	return douyinFetchBodyCtx(context.Background(), rawURL)
+}
+
+func douyinFetchBodyCtx(ctx context.Context, rawURL string) (string, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -135,7 +218,7 @@ func douyinFetchBody(rawURL string) (string, []byte, error) {
 		return "", nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", nil, err
 	}
@@ -150,7 +233,10 @@ func douyinFetchBody(rawURL string) (string, []byte, error) {
 func (d *DouyinBuiltinPlatform) GetPlatformName() string { return "Douyin" }
 
 // GetStreamURL 动态调用抖音 API 探测目标房间号，获得推流地址及封面和信息
-func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (string, string, string, error) {
+func (d *DouyinBuiltinPlatform) GetStreamURL(ctx context.Context, roomID string, quality string) (string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	origRoomID := roomID
 	roomID = resolveDouyinWebRid(roomID)
 
@@ -172,7 +258,7 @@ func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 	aBogus := builtinGenerateABogus(query, ua)
 	apiURL := fmt.Sprintf("https://live.douyin.com/webcast/room/web/enter/?%s&a_bogus=%s", query, aBogus)
 
-	req, err := http.NewRequest("GET", apiURL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -187,7 +273,7 @@ func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 	if myCookie != "" {
 		req.Header.Set("Cookie", myCookie)
 	} else {
-		req.Header.Set("Cookie", "ttwid=1%7C2iDIYVmjzMcpZ20fcaFde0VghXAA3NaNXE_SLR68IyE%7C1761045455%7Cab35197d5cfb21df6cbb2fa7ef1c9262206b062c315b9d04da746d0b37dfbc7d")
+		req.Header.Set("Cookie", "ttwid="+douyinAnonTTWID(ctx))
 	}
 
 	resp, err := builtinHTTPClient.Do(req)
@@ -196,15 +282,24 @@ func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", "", "", err
 	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", "", fmt.Errorf("抖音接口 HTTP %d（疑似限频或风控）", resp.StatusCode)
+	}
+	if len(body) == 0 {
+		return "", "", "", fmt.Errorf("抖音接口返回空响应（疑似风控拦截或 Cookie 失效）")
+	}
 
 	var data struct {
-		Data struct {
+		StatusCode int `json:"status_code"`
+		Data       struct {
 			Data []struct {
-				Status    int `json:"status"`
+				IDStr     string `json:"id_str"`
+				Status    int    `json:"status"`
+				Title     string `json:"title"`
 				StreamURL struct {
 					FlvPullURL    map[string]string `json:"flv_pull_url"`
 					HlsPullURLMap map[string]string `json:"hls_pull_url_map"`
@@ -219,7 +314,12 @@ func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 		} `json:"data"`
 	}
 
-	json.Unmarshal(body, &data)
+	if err := json.Unmarshal(body, &data); err != nil {
+		return "", "", "", fmt.Errorf("抖音接口返回非 JSON（疑似滑块/风控拦截）: %w", err)
+	}
+	if data.StatusCode != 0 {
+		return "", "", "", fmt.Errorf("抖音接口返回 status_code=%d（疑似风控或 Cookie 失效）", data.StatusCode)
+	}
 
 	anchorName := roomID
 	if data.Data.User.Nickname != "" {
@@ -227,8 +327,7 @@ func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 	}
 
 	avatar := ""
-	coverRe := regexp.MustCompile(`(?s)"(?:dynamic_cover|cover|room_cover)"\s*:\s*\{[^}]*"url_list"\s*:\s*\[\s*"([^"]+)"`)
-	if m := coverRe.FindSubmatch(body); len(m) >= 2 {
+	if m := douyinCoverRe.FindSubmatch(body); len(m) >= 2 {
 		avatar = strings.ReplaceAll(string(m[1]), `\u002F`, "/")
 	} else if len(data.Data.User.AvatarThumb.UrlList) > 0 {
 		avatar = data.Data.User.AvatarThumb.UrlList[0]
@@ -244,7 +343,7 @@ func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 		if shouldRefreshDouyinWebRid(origRoomID, roomID) {
 			douyinWebRidCache.Delete(origRoomID)
 			if again := resolveDouyinWebRid(origRoomID); again != roomID && again != origRoomID {
-				return d.GetStreamURL(again, quality)
+				return d.GetStreamURL(ctx, again, quality)
 			}
 		}
 		return "", anchorName, avatar, nil
@@ -254,34 +353,66 @@ func (d *DouyinBuiltinPlatform) GetStreamURL(roomID string, quality string) (str
 	if roomData.Status != 2 {
 		return "", anchorName, avatar, nil
 	}
-
-	var streamURL string
-	targetKeys := []string{"ORIGIN1", "ORIGIN", "FULL_HD1"}
-	if quality == "hd" {
-		targetKeys = []string{"HD1"}
-	} else if quality == "sd" {
-		targetKeys = []string{"SD1"}
+	if roomData.IDStr != "" {
+		setRealRoomID("Douyin_"+origRoomID, roomData.IDStr)
+	}
+	if title := strings.TrimSpace(roomData.Title); title != "" {
+		setLiveTitle("Douyin_"+origRoomID, title)
 	}
 
-	for _, key := range targetKeys {
-		streamURL = roomData.StreamURL.FlvPullURL[key]
-		if streamURL != "" {
-			break
-		}
-		streamURL = roomData.StreamURL.HlsPullURLMap[key]
-		if streamURL != "" {
-			break
-		}
-	}
-
+	// 连续短时断流时交替切换 HLS/FLV，绕过单路 FLV 节点 403 或老版 ffmpeg 不支持 FLV-HEVC 的兼容问题
+	preferHLS := shortFailStreak("Douyin_"+origRoomID)%2 == 1
+	streamURL := pickDouyinStreamURL(roomData.StreamURL.FlvPullURL, roomData.StreamURL.HlsPullURLMap, quality, preferHLS)
 	if streamURL == "" {
-		for _, v := range roomData.StreamURL.FlvPullURL {
-			streamURL = v
-			break
-		}
+		return "", anchorName, avatar, fmt.Errorf("抖音显示开播中但未返回可用流地址")
 	}
 
 	return streamURL, anchorName, avatar, nil
+}
+
+// pickDouyinStreamURL 按有序画质降级链挑选可用流地址，并在全部目标键缺失时做确定性兜底（含 HLS）。
+func pickDouyinStreamURL(flvMap, hlsMap map[string]string, quality string, preferHLS bool) string {
+	var targetKeys []string
+	switch quality {
+	case "hd":
+		targetKeys = []string{"HD1", "FULL_HD1", "ORIGIN1", "ORIGIN", "SD1", "SD2"}
+	case "sd":
+		targetKeys = []string{"SD1", "SD2", "HD1", "FULL_HD1", "ORIGIN1", "ORIGIN"}
+	default: // uhd
+		targetKeys = []string{"ORIGIN1", "ORIGIN", "FULL_HD1", "HD1", "SD1", "SD2"}
+	}
+
+	first, second := flvMap, hlsMap
+	if preferHLS {
+		first, second = hlsMap, flvMap
+	}
+
+	for _, key := range targetKeys {
+		if u := first[key]; u != "" {
+			return u
+		}
+		if u := second[key]; u != "" {
+			return u
+		}
+	}
+
+	// 确定性兜底：按 key 字典序遍历，避免 Go map 遍历随机跳档
+	for _, m := range []map[string]string{first, second} {
+		if len(m) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(m))
+		for k, v := range m {
+			if v != "" {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		if len(keys) > 0 {
+			return m[keys[0]]
+		}
+	}
+	return ""
 }
 
 // ---------------- Kuaishou ----------------

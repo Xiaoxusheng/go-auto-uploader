@@ -152,3 +152,114 @@ func TestTwitchAuthTokenExtraction(t *testing.T) {
 	}
 	builtinCookies = nil
 }
+
+func TestPickDouyinStreamURL(t *testing.T) {
+	flv := map[string]string{
+		"FULL_HD1": "https://flv.example/fhd.flv",
+		"SD1":      "https://flv.example/sd.flv",
+	}
+	hls := map[string]string{
+		"FULL_HD1": "https://hls.example/fhd.m3u8",
+		"SD1":      "https://hls.example/sd.m3u8",
+	}
+
+	// hd 缺 HD1 时按降级链命中 FULL_HD1（不再随机遍历 map）
+	if got := pickDouyinStreamURL(flv, hls, "hd", false); got != "https://flv.example/fhd.flv" {
+		t.Fatalf("hd degrade = %q", got)
+	}
+	// 短时断流 preferHLS=true 时优先选 HLS
+	if got := pickDouyinStreamURL(flv, hls, "hd", true); got != "https://hls.example/fhd.m3u8" {
+		t.Fatalf("hd preferHLS = %q", got)
+	}
+	// 仅有 HLS 未知键时仍能确定性兜底
+	onlyHLS := map[string]string{"Z_KEY": "https://hls/z.m3u8", "A_KEY": "https://hls/a.m3u8"}
+	if got := pickDouyinStreamURL(nil, onlyHLS, "uhd", false); got != "https://hls/a.m3u8" {
+		t.Fatalf("hls fallback = %q", got)
+	}
+}
+
+func TestBilibiliOrderedHostsAndRotation(t *testing.T) {
+	codec := &bilibiliCodec{
+		BaseURL: "/live-bvc/123.flv?",
+		URLInfo: []bilibiliURLInfo{
+			{Host: "https://cn-mcdn-01.bilivideo.com", Extra: "k=mcdn"},
+			{Host: "https://d1--cn-gotcha01.bilivideo.com", Extra: "k=g1"},
+			{Host: "https://pcdn-02.bilivideo.com", Extra: "k=pcdn"},
+			{Host: "https://d1--ov-gotcha05.bilivideo.com", Extra: "k=g5"},
+		},
+	}
+
+	// mcdn/pcdn 降权后顺序应为: g1 → g5 → mcdn → pcdn
+	if got := buildBilibiliStreamURLWithOffset(codec, 0); got != "https://d1--cn-gotcha01.bilivideo.com/live-bvc/123.flv?k=g1" {
+		t.Fatalf("offset 0 = %q", got)
+	}
+	if got := buildBilibiliStreamURLWithOffset(codec, 1); got != "https://d1--ov-gotcha05.bilivideo.com/live-bvc/123.flv?k=g5" {
+		t.Fatalf("offset 1 = %q", got)
+	}
+	if got := buildBilibiliStreamURLWithOffset(codec, 2); got != "https://cn-mcdn-01.bilivideo.com/live-bvc/123.flv?k=mcdn" {
+		t.Fatalf("offset 2 = %q", got)
+	}
+	if got := buildBilibiliStreamURLWithOffset(codec, 4); got != "https://d1--cn-gotcha01.bilivideo.com/live-bvc/123.flv?k=g1" {
+		t.Fatalf("offset wrap = %q", got)
+	}
+}
+
+func TestSoopPickPreset(t *testing.T) {
+	presets := []soopParsedPreset{
+		{Name: "original", Res: 1080, BPS: 8000},
+		{Name: "hd4k", Res: 1080, BPS: 6000},
+		{Name: "hd", Res: 720, BPS: 3000},
+		{Name: "sd", Res: 480, BPS: 1000},
+	}
+	if got := soopPickPreset(presets, "uhd"); got != "original" {
+		t.Fatalf("uhd = %q want original", got)
+	}
+	if got := soopPickPreset(presets, "hd"); got != "hd" {
+		t.Fatalf("hd = %q want hd (must not match hd4k)", got)
+	}
+	if got := soopPickPreset(presets, "sd"); got != "sd" {
+		t.Fatalf("sd = %q want sd", got)
+	}
+}
+
+func TestOverseasProxyPrecedence(t *testing.T) {
+	oldCfg := *Config()
+	defer SetConfig(&oldCfg)
+
+	t.Setenv("HTTPS_PROXY", "http://env-proxy:8080")
+	SetConfig(&BuiltinConfig{OverseasProxy: "socks5://cfg-proxy:1080"})
+	if got := overseasProxyURL(); got != "socks5://cfg-proxy:1080" {
+		t.Fatalf("配置优先应返回 cfg-proxy，实际 %q", got)
+	}
+
+	SetConfig(&BuiltinConfig{OverseasProxy: ""})
+	if got := overseasProxyURL(); got != "http://env-proxy:8080" {
+		t.Fatalf("留空应回退环境变量，实际 %q", got)
+	}
+}
+
+func TestOnCookiesUpdatedResetsErrorsAndHealth(t *testing.T) {
+	builtinCookieProbes.Store("Douyin", &cookieProbeState{consecutiveErrors: 12})
+	builtinCookieHealth.Store("Douyin", CookieHealth{Platform: "Douyin", State: "suspect"})
+	t.Cleanup(func() {
+		builtinCookieProbes.Delete("Douyin")
+		builtinCookieHealth.Delete("Douyin")
+	})
+
+	// 更新新 Cookie → 清零错误计数并转 unknown 待复检
+	onCookiesUpdated(BuiltinCookieConfig{Douyin: "old"}, BuiltinCookieConfig{Douyin: "new"})
+	stAny, _ := builtinCookieProbes.Load("Douyin")
+	if stAny.(*cookieProbeState).consecutiveErrors != 0 {
+		t.Fatal("更新 Cookie 后应清零连续错误计数")
+	}
+	hAny, ok := builtinCookieHealth.Load("Douyin")
+	if !ok || hAny.(CookieHealth).State != "unknown" {
+		t.Fatalf("更新后状态应重置为 unknown，实际 %+v", hAny)
+	}
+
+	// 清空 Cookie → 删除旧健康状态
+	onCookiesUpdated(BuiltinCookieConfig{Douyin: "new"}, BuiltinCookieConfig{Douyin: ""})
+	if _, ok := builtinCookieHealth.Load("Douyin"); ok {
+		t.Fatal("清空 Cookie 后应移除健康告警")
+	}
+}

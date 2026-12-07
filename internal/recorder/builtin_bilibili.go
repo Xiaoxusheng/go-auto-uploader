@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,20 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
+	"time"
+)
+
+type biliAnchorCacheEntry struct {
+	name      string
+	avatar    string
+	updatedAt time.Time
+}
+
+var (
+	biliAnchorCacheMu  sync.Mutex
+	biliAnchorCache    = make(map[int64]biliAnchorCacheEntry)
+	biliAnchorCacheTTL = 30 * time.Minute
 )
 
 type BilibiliBuiltinPlatform struct{}
@@ -20,7 +35,11 @@ func (b *BilibiliBuiltinPlatform) GetPlatformName() string { return "Bilibili" }
 // GetStreamURL 解析 B 站直播间：走 xlive getRoomPlayInfo v2 接口拼装 FLV 直链
 // （host + base_url + extra），画质按 accept_qn 就近匹配；服务端授予的档位低于
 // 请求档位（匿名/风控限速）时以授予档为准。未开播返回空 url 且 err 为 nil。
-func (b *BilibiliBuiltinPlatform) GetStreamURL(roomID string, quality string) (string, string, string, error) {
+func (b *BilibiliBuiltinPlatform) GetStreamURL(ctx context.Context, roomID string, quality string) (string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	origRoomID := roomID
 	roomID = bilibiliNormalizeRoomID(roomID)
 	if roomID == "" {
 		return "", "", "", fmt.Errorf("B站房间号为空")
@@ -29,16 +48,21 @@ func (b *BilibiliBuiltinPlatform) GetStreamURL(roomID string, quality string) (s
 	cookie := bilibiliCookie()
 
 	// 第一次请求 qn=0 只为拿真实房间号、uid、开播状态与可用画质列表
-	info, err := b.fetchRoomPlayInfo(roomID, 0, cookie)
+	info, err := b.fetchRoomPlayInfo(ctx, roomID, 0, cookie)
 	if err != nil {
 		return "", roomID, "", err
 	}
 
-	// Master/info 补齐主播名与头像（未开播时也返回，供前端展示；失败不致命）
-	anchorName, avatar := b.fetchAnchorInfo(info.Data.UID, cookie)
+	// Master/info 补齐主播名与头像（带 30 分钟缓存，削减一半 B 站轮询 API 请求）
+	anchorName, avatar := b.fetchAnchorInfo(ctx, info.Data.UID, cookie)
 	if info.Data.LiveStatus != 1 {
 		// live_status: 0 未开播，2 轮播（录播轮放，不当作真实开播）
 		return "", anchorName, avatar, nil
+	}
+	setRealRoomID("Bilibili_"+origRoomID, fmt.Sprint(info.Data.RoomID))
+	// 仅在开播时顺手取直播间标题，未开播不发请求、不增加风控面
+	if title := b.fetchRoomTitle(ctx, info.Data.RoomID, cookie); title != "" {
+		setLiveTitle("Bilibili_"+origRoomID, title)
 	}
 
 	codec := pickBilibiliCodec(info.Data.PlayurlInfo.Playurl.Stream)
@@ -48,14 +72,16 @@ func (b *BilibiliBuiltinPlatform) GetStreamURL(roomID string, quality string) (s
 
 	if target := pickBilibiliQN(codec.AcceptQN, quality); target != 0 && target != codec.CurrentQN {
 		// 当前档位与目标不符时二次请求指定画质；二次失败则退回已拿到的流
-		if detail, derr := b.fetchRoomPlayInfo(fmt.Sprint(info.Data.RoomID), target, cookie); derr == nil && detail.Data.LiveStatus == 1 {
+		if detail, derr := b.fetchRoomPlayInfo(ctx, fmt.Sprint(info.Data.RoomID), target, cookie); derr == nil && detail.Data.LiveStatus == 1 {
 			if dc := pickBilibiliCodec(detail.Data.PlayurlInfo.Playurl.Stream); dc != nil {
 				codec = dc
 			}
 		}
 	}
 
-	streamURL := buildBilibiliStreamURL(codec)
+	// 连续短时异常退出时按次轮换备用 CDN host，规避单节点 403/限速
+	offset := shortFailStreak("Bilibili_" + origRoomID)
+	streamURL := buildBilibiliStreamURLWithOffset(codec, offset)
 	if streamURL == "" {
 		return "", anchorName, avatar, errors.New("已开播但流地址拼装失败")
 	}
@@ -90,15 +116,17 @@ type bilibiliFormatGroup struct {
 	Codec      []bilibiliCodec `json:"codec"`
 }
 
+type bilibiliURLInfo struct {
+	Host  string `json:"host"`
+	Extra string `json:"extra"`
+}
+
 type bilibiliCodec struct {
-	CodecName string `json:"codec_name"`
-	CurrentQN int    `json:"current_qn"`
-	AcceptQN  []int  `json:"accept_qn"`
-	BaseURL   string `json:"base_url"`
-	URLInfo   []struct {
-		Host  string `json:"host"`
-		Extra string `json:"extra"`
-	} `json:"url_info"`
+	CodecName string            `json:"codec_name"`
+	CurrentQN int               `json:"current_qn"`
+	AcceptQN  []int             `json:"accept_qn"`
+	BaseURL   string            `json:"base_url"`
+	URLInfo   []bilibiliURLInfo `json:"url_info"`
 }
 
 type bilibiliMasterInfo struct {
@@ -115,12 +143,12 @@ type bilibiliMasterInfo struct {
 
 // fetchRoomPlayInfo 请求 xlive getRoomPlayInfo；qn 传 0 时仅探测画质列表。
 // code!=0（房间不存在/风控）按错误处理，live_status!=1 由调用方按未开播处理。
-func (b *BilibiliBuiltinPlatform) fetchRoomPlayInfo(roomID string, qn int, cookie string) (*bilibiliRoomInfo, error) {
+func (b *BilibiliBuiltinPlatform) fetchRoomPlayInfo(ctx context.Context, roomID string, qn int, cookie string) (*bilibiliRoomInfo, error) {
 	apiURL := fmt.Sprintf(
 		"https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=%s&protocol=0,1&format=0,1,2&codec=0,1&qn=%d&platform=web&ptype=8&dolby=5&panorama=1",
 		url.QueryEscape(roomID), qn)
 
-	body, err := bilibiliGet(apiURL, cookie)
+	body, err := bilibiliGet(ctx, apiURL, cookie)
 	if err != nil {
 		return nil, err
 	}
@@ -142,13 +170,20 @@ func (b *BilibiliBuiltinPlatform) fetchRoomPlayInfo(roomID string, qn int, cooki
 	return &info, nil
 }
 
-// fetchAnchorInfo 请求 live_user/v1/Master/info 拿主播名与头像，失败不致命
-func (b *BilibiliBuiltinPlatform) fetchAnchorInfo(uid int64, cookie string) (string, string) {
+// fetchAnchorInfo 请求 live_user/v1/Master/info 拿主播名与头像，带 30 分钟缓存降低风控面，失败不致命
+func (b *BilibiliBuiltinPlatform) fetchAnchorInfo(ctx context.Context, uid int64, cookie string) (string, string) {
 	if uid == 0 {
 		return "", ""
 	}
+	biliAnchorCacheMu.Lock()
+	if e, ok := biliAnchorCache[uid]; ok && time.Since(e.updatedAt) < biliAnchorCacheTTL {
+		biliAnchorCacheMu.Unlock()
+		return e.name, e.avatar
+	}
+	biliAnchorCacheMu.Unlock()
+
 	apiURL := fmt.Sprintf("https://api.live.bilibili.com/live_user/v1/Master/info?uid=%d", uid)
-	body, err := bilibiliGet(apiURL, cookie)
+	body, err := bilibiliGet(ctx, apiURL, cookie)
 	if err != nil {
 		return "", ""
 	}
@@ -163,12 +198,45 @@ func (b *BilibiliBuiltinPlatform) fetchAnchorInfo(uid int64, cookie string) (str
 	if face != "" {
 		face = "/api/v1/builtin_recorder/proxy_image?url=" + url.QueryEscape(face)
 	}
+	if name != "" || face != "" {
+		biliAnchorCacheMu.Lock()
+		if len(biliAnchorCache) > 2048 {
+			clear(biliAnchorCache)
+		}
+		biliAnchorCache[uid] = biliAnchorCacheEntry{name: name, avatar: face, updatedAt: time.Now()}
+		biliAnchorCacheMu.Unlock()
+	}
 	return name, face
 }
 
+// fetchRoomTitle 拉取 B 站直播间标题（仅开播时调用，失败不致命）。
+func (b *BilibiliBuiltinPlatform) fetchRoomTitle(ctx context.Context, realRoomID int64, cookie string) string {
+	if realRoomID == 0 {
+		return ""
+	}
+	apiURL := fmt.Sprintf("https://api.live.bilibili.com/room/v1/Room/get_info?room_id=%d", realRoomID)
+	body, err := bilibiliGet(ctx, apiURL, cookie)
+	if err != nil {
+		return ""
+	}
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			Title string `json:"title"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &resp) != nil || resp.Code != 0 {
+		return ""
+	}
+	return strings.TrimSpace(resp.Data.Title)
+}
+
 // bilibiliGet 统一的 GET 请求：带直播页 Referer 与 UA，可选 Cookie
-func bilibiliGet(apiURL string, cookie string) ([]byte, error) {
-	req, err := http.NewRequest("GET", apiURL, nil)
+func bilibiliGet(ctx context.Context, apiURL string, cookie string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -354,29 +422,53 @@ func lookupBilibiliCodec(streams []bilibiliStream, idx int) *bilibiliCodec {
 	return &c[ci]
 }
 
-// buildBilibiliStreamURL 按官方播放器规则拼装直链：host + base_url (+ "?" + extra)。
-// base_url 常自带尾部 "?"，此时直接追加 extra。
+// buildBilibiliStreamURL 按官方播放器规则拼装直链（默认首节点）。
 func buildBilibiliStreamURL(codec *bilibiliCodec) string {
+	return buildBilibiliStreamURLWithOffset(codec, 0)
+}
+
+// orderedBilibiliHosts 将正规 CDN 节点排前，高抖动的 mcdn / pcdn 节点降权到末尾（保留原序）。
+func orderedBilibiliHosts(infos []bilibiliURLInfo) []bilibiliURLInfo {
+	var primary, deprioritized []bilibiliURLInfo
+	for _, u := range infos {
+		if strings.TrimSpace(u.Host) == "" {
+			continue
+		}
+		lh := strings.ToLower(u.Host)
+		if strings.Contains(lh, "mcdn") || strings.Contains(lh, "pcdn") {
+			deprioritized = append(deprioritized, u)
+		} else {
+			primary = append(primary, u)
+		}
+	}
+	return append(primary, deprioritized...)
+}
+
+// buildBilibiliStreamURLWithOffset 拼装 B 站直链，支持按 offset 轮换备用 CDN host。
+// base_url 常自带尾部 "?"，此时直接追加 extra。
+func buildBilibiliStreamURLWithOffset(codec *bilibiliCodec, offset int) string {
 	if codec == nil || codec.BaseURL == "" || len(codec.URLInfo) == 0 {
 		return ""
 	}
-	for _, u := range codec.URLInfo {
-		if u.Host == "" {
-			continue
-		}
-		host := u.Host
-		if idx := strings.Index(host, "//"); idx != -1 && !strings.HasPrefix(host, "https://") {
-			host = "https://" + host[idx+2:]
-		} else if !strings.Contains(host, "//") {
-			host = "https://" + strings.TrimPrefix(host, "https:")
-		}
-		base := codec.BaseURL
-		if strings.HasSuffix(base, "?") {
-			return host + base + u.Extra
-		}
-		return host + base + "?" + u.Extra
+	hosts := orderedBilibiliHosts(codec.URLInfo)
+	if len(hosts) == 0 {
+		return ""
 	}
-	return ""
+	if offset < 0 {
+		offset = 0
+	}
+	u := hosts[offset%len(hosts)]
+	host := u.Host
+	if idx := strings.Index(host, "//"); idx != -1 && !strings.HasPrefix(host, "https://") {
+		host = "https://" + host[idx+2:]
+	} else if !strings.Contains(host, "//") {
+		host = "https://" + strings.TrimPrefix(host, "https:")
+	}
+	base := codec.BaseURL
+	if strings.HasSuffix(base, "?") {
+		return host + base + u.Extra
+	}
+	return host + base + "?" + u.Extra
 }
 
 // pickBilibiliQN 从 accept_qn 里按画质诉求选档。

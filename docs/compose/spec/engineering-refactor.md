@@ -10,7 +10,7 @@ commits: e1f42e8..99763cc
 
 ## Report
 
-**What was built** — 在不改对外 CLI/REST/配置 JSON 字段的前提下，将巨型 `package main` 拆为 16+ 个 `internal/*` 领域包，并在本轮收口：`main.go` 收为 flag + `app.Run`（72 行）；上传/报告/主播探测/通知/Hub 生命周期迁入 `internal/app`；全部 REST/WS Handler 迁入 `api/http.Server`（依赖经方法访问 app 状态）；`webapi.go`/`builtin_shim.go`/`handlefile_pipeline.go` 删除。Telegram/QQ bots 仍留 package main，经 `compat.go` 薄别名访问 app。SIGINT/SIGTERM 可优雅停 Worker；已交叉编译部署至 192.168.5.10。
+**What was built** — 在不改对外 CLI/REST/配置 JSON 字段的前提下，将巨型 `package main` 拆为 16+ 个 `internal/*` 领域包，并在本轮收口：`main.go` 收为 flag + `app.Run`（72 行）；上传/报告/主播探测/通知/Hub 生命周期迁入 `internal/app`；全部 REST/WS Handler 迁入 `api/http.Server`（依赖经方法访问 app 状态）；`webapi.go`/`builtin_shim.go`/`handlefile_pipeline.go` 删除。Telegram/QQ bots 仍留 package main，经 `compat.go` 薄别名访问 app。SIGINT/SIGTERM 可优雅停 Worker；已交叉编译部署至测试服务器。
 
 **Verification** — `go build ./...` PASS；`go test ./... -count=1` PASS（含 `upload`、`upload/api/http` 与全部 internal 包）；`go vet ./...` PASS。线上 `systemctl` active，`:8888` HTTP 200。
 
@@ -74,5 +74,5 @@ qq_bot.go            仍留 package main（经 compat 访问 app）
 - [x] T10c: builtin_recorder 运行时迁 internal/recorder + api/http 路由 + Pipeline — acceptance: test PASS (covers: S2)
 - [x] T11: main 编排迁入 internal/app（upload/report/streamers/notify/hubs） — acceptance: main.go ≤150 行且 `go test ./...` PASS (covers: S2)
 - [x] T12: webapi Handler 拆到 api/http 并注入依赖 — acceptance: webapi.go 删除；REST/WS 测试迁至 api/http 且 PASS (covers: S2)
-- [x] T13: 全量验证 + 交叉编译部署 192.168.5.10 — acceptance: build/test/vet PASS；服务 active；:8888 HTTP 200 (covers: S2)
+- [x] T13: 全量验证 + 交叉编译部署测试服务器 — acceptance: build/test/vet PASS；服务 active；:8888 HTTP 200 (covers: S2)
 - [x] T14: 同步 architecture.md / refactor-plan.md 遗留状态 — acceptance: 文档不再声称 webapi/main 内联编排 (covers: S2)

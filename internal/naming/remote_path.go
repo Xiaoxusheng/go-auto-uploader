@@ -1,6 +1,7 @@
 package naming
 
 import (
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -31,8 +32,9 @@ func CleanRemoteDir(relDir string) string {
 	return strings.Join(parts, "/")
 }
 
-// BuildRemotePath 组装 OpenList 目标路径 safeBase/cleanDir/cleanName。
+// BuildRemotePath 组装 OpenList 目标路径 safeBase/cleanDir/cleanName（始终使用 POSIX "/" 分隔）。
 func BuildRemotePath(safeBase, relDir, baseName string) string {
 	name := CleanFileName(baseName)
-	return filepath.ToSlash(filepath.Join(safeBase, CleanRemoteDir(relDir), name))
+	base := strings.ReplaceAll(strings.TrimSpace(safeBase), `\`, "/")
+	return path.Join(base, CleanRemoteDir(relDir), name)
 }

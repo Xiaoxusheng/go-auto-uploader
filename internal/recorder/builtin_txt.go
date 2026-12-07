@@ -1,9 +1,22 @@
 package recorder
 
 import (
+	"log"
 	"os"
 	"strings"
+
+	"upload/internal/fsutil"
 )
+
+// writeBuiltinURLsFile 原子写回 builtin_urls.txt，避免非原子覆写中途被 3 秒热重载
+// 读到截断内容而将未写完的主播误判为“已删除”并强行停录。
+func writeBuiltinURLsFile(data []byte) error {
+	if err := fsutil.AtomicWrite("builtin_urls.txt", data, 0644); err != nil {
+		log.Printf("[BUILTIN] ⚠️ 原子写入 builtin_urls.txt 失败: %v", err)
+		return err
+	}
+	return nil
+}
 
 func parseBuiltinLine(line string) (isPaused bool, platform string, roomID string, customName string, rawURL string, flags BuiltinTaskFlags) {
 	return ParseLine(line)
@@ -60,6 +73,12 @@ func syncBuiltinAnchorToTxt(action string, platform, roomID string, rawLine stri
 				} else {
 					newLines = append(newLines, trimmed)
 				}
+			} else if action == "add" {
+				// 名单里已有该主播（典型为暂停态）时，重复添加按「恢复」处理：
+				// 若不加分支直接落空，这行会被整体丢弃——实测添加一个暂停中的主播
+				// 会把名单行删掉，重启后主播凭空消失；且 API 层 add 已启动监控，
+				// 名单去掉 # 才能与内存运行态一致，否则 3s 后热重载会把任务打回暂停。
+				newLines = append(newLines, strings.TrimSpace(strings.TrimPrefix(trimmed, "#")))
 			}
 		} else {
 			newLines = append(newLines, trimmed)
@@ -70,7 +89,7 @@ func syncBuiltinAnchorToTxt(action string, platform, roomID string, rawLine stri
 		newLines = append(newLines, strings.TrimSpace(rawLine))
 	}
 
-	os.WriteFile("builtin_urls.txt", []byte(strings.Join(newLines, "\n")+"\n"), 0644)
+	_ = writeBuiltinURLsFile([]byte(strings.Join(newLines, "\n") + "\n"))
 }
 
 // persistBuiltinFlagsToTxt 将单主播录屏/截屏开关写回 builtin_urls.txt
@@ -99,7 +118,7 @@ func persistBuiltinFlagsToTxt(platform, roomID string, flags BuiltinTaskFlags) {
 		}
 	}
 	if changed {
-		_ = os.WriteFile("builtin_urls.txt", []byte(strings.Join(lines, "\n")+"\n"), 0644)
+		_ = writeBuiltinURLsFile([]byte(strings.Join(lines, "\n") + "\n"))
 	}
 }
 

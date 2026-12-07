@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"upload/internal/procutil"
+
 )
 
 // IsTS 判断是否为 .ts 直播切片（大小写不敏感）。
@@ -17,10 +19,10 @@ func IsTS(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".ts")
 }
 
-// IsArtifact 中间产物（.part/.tmp）不得进入上传链路。
+// IsArtifact 中间产物（.part/.tmp）及花屏坏分片（.flaw）不得进入上传链路。
 func IsArtifact(path string) bool {
 	lower := strings.ToLower(path)
-	return strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".tmp")
+	return strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".flaw")
 }
 
 // TSToMP4 将 tsPath 无损封装为同名 .mp4。
@@ -50,6 +52,7 @@ func TSToMP4(tsPath, ffmpegBin string) (string, error) {
 	for i, args := range attempts {
 		start := time.Now()
 		cmd := exec.Command(ffmpegBin, args...)
+	procutil.HideWindow(cmd)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {

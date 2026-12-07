@@ -3,9 +3,6 @@
 > 状态：**✅ 已完成**（2026-09-30）。本文件是本次 Web UI/UX 重构的唯一计划与进度真值来源。
 > 目标：把 Go Auto Uploader 控制台从「沉浸暗色仪表盘」重构为「Editorial Workspace / Automation Workspace」——
 > 一个成熟的自动化文件处理工作台，参考 Notion / Linear / GitBook / AI2CC Workspace 的信息架构与视觉语言。
-> **分支说明**：本计划在 pose-gate 分支全量实施（含姿态训练页）；main 分支（基线，无姿态门）同版实施，
-> 但按用户要求剥离了姿态训练页、高光判定实时队列卡（依赖 main 不存在的 /highlight/live、/highlight/thumb 端点）
-> 以及 min_ac1、分析并行路数两个 main 后端没有的设置项。其余完全一致。
 > **不是**把深色页面换成白色，而是重新设计信息架构、页面层级、Shell、表格、列表、设置与移动端。
 
 ---

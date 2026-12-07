@@ -30,4 +30,9 @@ func TestBuildRemotePath(t *testing.T) {
 	if len(got) < len("/home/_safe_uploads/") || got[:len("/home/_safe_uploads/")] != "/home/_safe_uploads/" {
 		t.Fatalf("got %q", got)
 	}
+	custom := BuildRemotePath("/百度网盘/_safe_uploads", "小五不苟/2026-12-01/Screenshots", "小五不苟_2026-12-01_cover_0073.png")
+	wantPrefix := "/百度网盘/_safe_uploads/小五不苟/2026-12-01/Screenshots/"
+	if len(custom) < len(wantPrefix) || custom[:len(wantPrefix)] != wantPrefix {
+		t.Fatalf("custom remote path = %q, want prefix %q", custom, wantPrefix)
+	}
 }

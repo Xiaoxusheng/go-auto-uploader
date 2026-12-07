@@ -2,12 +2,14 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -151,4 +153,112 @@ func (c *OpenListClient) Put(ctx context.Context, remotePath string, body io.Rea
 		r.Code = resp.StatusCode
 	}
 	return &PutResult{Code: r.Code, Message: r.Message}, nil
+}
+
+// PathCheckResult 表示对 OpenList 远端目录的一次探测结果。
+type PathCheckResult struct {
+	Code            int
+	Message         string
+	Exists          bool
+	StorageNotFound bool
+	ObjectNotFound  bool
+}
+
+// IsStorageNotFoundMessage 判断 OpenList 报错是否表示挂载存储不存在（典型如 /home 未挂载）。
+func IsStorageNotFoundMessage(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "storage not found") ||
+		strings.Contains(lower, "failed get storage") ||
+		strings.Contains(msg, "找不到存储") ||
+		strings.Contains(msg, "未找到存储") ||
+		strings.Contains(msg, "获取存储失败")
+}
+
+// IsObjectNotFoundMessage 判断 OpenList 报错是否为挂载点下子目录/对象尚不存在。
+func IsObjectNotFoundMessage(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "object not found") ||
+		strings.Contains(lower, "file not found") ||
+		strings.Contains(msg, "找不到对象")
+}
+
+// CheckPath 调用 OpenList /api/fs/get 探测远端路径是否存在。
+func (c *OpenListClient) CheckPath(ctx context.Context, remotePath string) (*PathCheckResult, error) {
+	base, _, _, token := c.snapshot()
+	payload, err := json.Marshal(map[string]string{"path": remotePath})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/fs/get", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", token)
+	}
+
+	resp, err := c.httpCli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	var r struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); decodeErr != nil {
+		r.Code = resp.StatusCode
+		r.Message = "解析远端响应失败"
+	} else if r.Code == 0 {
+		r.Code = resp.StatusCode
+	}
+	res := &PathCheckResult{
+		Code:            r.Code,
+		Message:         r.Message,
+		Exists:          r.Code == http.StatusOK,
+		StorageNotFound: IsStorageNotFoundMessage(r.Message),
+		ObjectNotFound:  IsObjectNotFoundMessage(r.Message),
+	}
+	return res, nil
+}
+
+// VerifyBasePath 校验 OpenList 远端挂载根目录是否可用。
+// 若配置为多级子路径（如 /百度网盘/直播归档）且子目录尚未创建，会继续探测首段挂载点 /百度网盘：
+// 只要挂载点存在，OpenList 在首次 PUT 上传时会自动创建子目录，因此返回 mountOK=true。
+func (c *OpenListClient) VerifyBasePath(ctx context.Context, basePath string) (exists bool, mountOK bool, detail string, err error) {
+	cleaned := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(basePath), `\`, "/"), "/"))
+	res, err := c.CheckPath(ctx, cleaned)
+	if err != nil {
+		return false, false, "", err
+	}
+	if res.Exists {
+		return true, true, fmt.Sprintf("远端路径 %s 存在且可访问", cleaned), nil
+	}
+	if res.StorageNotFound {
+		return false, false, fmt.Sprintf("OpenList 未找到存储挂载路径 %s（%s）", cleaned, res.Message), nil
+	}
+	if res.ObjectNotFound && cleaned != "/" {
+		parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+		if len(parts) > 1 {
+			mountRoot := "/" + parts[0]
+			mres, merr := c.CheckPath(ctx, mountRoot)
+			if merr == nil {
+				if mres.Exists {
+					return false, true, fmt.Sprintf("存储挂载点 %s 存在，子目录 %s 将在首次上传时自动创建", mountRoot, cleaned), nil
+				}
+				if mres.StorageNotFound {
+					return false, false, fmt.Sprintf("OpenList 未找到存储挂载路径 %s（%s）", mountRoot, mres.Message), nil
+				}
+			}
+		}
+	}
+	return false, false, fmt.Sprintf("校验远端路径 %s 失败（Code: %d, %s）", cleaned, res.Code, res.Message), nil
 }

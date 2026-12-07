@@ -31,15 +31,16 @@ func TestScanFilters(t *testing.T) {
 	write(t, filepath.Join(dir, "fresh.ts"), 100, 10*time.Second)
 	// 0 字节 → 删除
 	write(t, filepath.Join(dir, "zero.ts"), 0, 5*time.Minute)
-	// 中间产物
+	// 中间产物与花屏坏分片均不得入候选
 	write(t, filepath.Join(dir, "half.mp4.part"), 50, 5*time.Minute)
+	write(t, filepath.Join(dir, "bad.ts.flaw"), 2048, 5*time.Minute)
 
 	var zero, artifact, active int
 	var files int
 	res := Scan(context.Background(), Options{
-		Dirs: []string{dir},
-		IsQueued: func(string) bool { return false },
-		OnFile:   func(_, _ string, _ int64) { files++ },
+		Dirs:       []string{dir},
+		IsQueued:   func(string) bool { return false },
+		OnFile:     func(_, _ string, _ int64) { files++ },
 		OnZeroByte: func(string) { zero++ },
 		OnArtifact: func(string) { artifact++ },
 		OnActive:   func(string) { active++ },
@@ -51,8 +52,8 @@ func TestScanFilters(t *testing.T) {
 	if zero != 1 {
 		t.Fatalf("zero=%d", zero)
 	}
-	if artifact != 1 {
-		t.Fatalf("artifact=%d", artifact)
+	if artifact != 2 {
+		t.Fatalf("artifact=%d want 2", artifact)
 	}
 	if files != 1 {
 		t.Fatalf("onFile=%d", files)
@@ -106,5 +107,20 @@ func TestScanOnErrorHook(t *testing.T) {
 	})
 	if atomic.LoadInt32(&errs) == 0 {
 		t.Log("no OnError fired (platform may not report missing root)")
+	}
+}
+
+func TestScanSkipExtensions(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "seg.ts"), 1024, 5*time.Minute)
+	write(t, filepath.Join(dir, "seg.xml"), 512, 5*time.Minute)
+	write(t, filepath.Join(dir, "seg.ass"), 768, 5*time.Minute)
+
+	res := Scan(context.Background(), Options{
+		Dirs:           []string{dir},
+		SkipExtensions: []string{".xml", ".ass"},
+	})
+	if len(res.Candidates) != 1 || filepath.Base(res.Candidates[0].Path) != "seg.ts" {
+		t.Fatalf("SkipExtensions 应跳过 .xml/.ass，实际 candidates=%+v", res.Candidates)
 	}
 }
