@@ -1,8 +1,7 @@
 # 姿态门使用指南（highlight_pose_gate）
 
 > 面向运维与使用者。读完这篇你能：开/关姿态门、调阈值、验证它在跑、换门头模型、出问题时回退。
-> 算法推导见 `docs/highlight-spatial-de.md`，上线验收计划见 `docs/pose-gate-rollout-plan.md`，
-> 服务器部署细节见 `docs/POSE_GATE_SERVER_RUNBOOK.md`。
+> 完整配置字段参见 [`docs/configuration.md`](configuration.md)。
 
 ## 1. 它是干什么的
 
@@ -27,7 +26,7 @@
 ## 2. 前置条件（两条硬性要求）
 
 1. **必须用 CGO 构建**。纯 Go 构建（`CGO_ENABLED=0`）下姿态门是空桩：不报错、不抽帧、**静默不生效**。
-   本机 Windows 用 `CGO_ENABLED=1 go build`；Linux 服务器构建见 Runbook（sysroot 方案）。
+   本机 Windows 用 `CGO_ENABLED=1 go build ./cmd/uploader`；Linux 在目标环境安装 `gcc` 与对应架构的 `libonnxruntime.so` 后同样执行 `CGO_ENABLED=1 go build ./cmd/uploader`。
 2. **运行时依赖两个文件**，默认放在 exe 同目录：
    - `onnxruntime.dll`（运行库，1.30+）
    - `yolov8n-pose.onnx`（人体姿态模型，输入 640）
@@ -103,7 +102,7 @@
 
 生产服务器是 CGO 姿态门版，**绝不能把本机交叉编译的 `CGO_ENABLED=0` 二进制传上去**——
 姿态门会静默退化成纯 Go 桩，日志里不会有任何报错，只有高光产出消失这一个症状。
-正确流程（源码包 + 服务器上 CGO=1 构建）完整写在 `docs/POSE_GATE_SERVER_RUNBOOK.md`，
+正确流程是在目标 Linux 服务器上直接用源码执行 `CGO_ENABLED=1 go build ./cmd/uploader` 构建，
 部署前先跑 `CGO_ENABLED=0 GOOS=linux go build ./...` 排除 Linux 专属文件冲突。
 
 ## 8. 训练侧怎么配合

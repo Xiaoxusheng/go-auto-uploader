@@ -31,20 +31,20 @@
 | macOS Intel / Apple Silicon | `uploader-darwin-amd64.tar.gz` / `-arm64` | 解压后 `chmod +x uploader && ./uploader` |
 
 * 发行包由 GitHub Actions 在打 `v*` tag 时自动构建（Vet & Test → 全平台矩阵 → 自动发布），产物为**纯 Go 静态构建**（`CGO_ENABLED=0`）：单文件、无动态库依赖，姿态语义门自动关闭，其余功能完全一致。
-* 需要姿态语义门 / 全自动训练，请切到 `pose-gate` 分支用 `CGO_ENABLED=1` 自行构建（见下方编译说明）。
+* 需要启用姿态语义门（ONNX 推理）与姿态训练推理，直接基于 `main` 分支用 `CGO_ENABLED=1` 自行构建即可（见下方编译说明）。
 * 首次启动会在当前目录生成 `config.json`、`builtin_urls.txt`、`data/`；**默认账号 `admin`，密码 `admin`，请立即在「设置」里改掉**。
 * `ffmpeg` 必须放在可执行文件同级目录（Windows 为 `ffmpeg.exe`）或加入 `PATH`，否则录制与高光分析不可用。
 * 发版流程：使用标准化发版脚本 `.\scripts\release.ps1 -Bump minor`（Windows）或 `./scripts/release.sh --bump minor`（Linux/macOS），详见 [docs/release.md](docs/release.md)；推送 `v*` Tag 后 CI 自动编译并发布 GitHub Release，无需本地手工打包。
 
-## 🌿 分支说明（先看这个）
+## 🌿 分支与构建说明（先看这个）
 
-| 分支 | 内容 | 姿态语义门 | 全自动训练 |
+> 原 `pose-gate` 分支已于 `v2.6.0` 合并至 **`main`**，远端仓库现仅维护 `main` 单主干分支，不再区分分支版本。
+> 姿态语义门推理是否启用仅由编译参数 `CGO_ENABLED` 控制：
+
+| 构建方式 | 获取方式 | 包含能力 | 姿态语义门（ONNX 推理） |
 | --- | --- | --- | --- |
-| `main` | **基线版**：录制 / 高光（运动+音频双因子）/ 上传 / 控制台 | ❌（纯 Go 桩自动关闭） | ❌ |
-| `pose-gate` | **完整版**：在基线上增加姿态语义门 + 全自动训练管线 + 「姿态训练」控制台页 | ✅ | ✅ |
-
-> ⚠️ `pose-gate` 是长期开发分支，**不合并回 main**；两个分支的 README 各自描述所在分支的功能。
-> 想用姿态门请直接切换到该分支自行构建，或下载该分支的 Release 构建。
+| **纯 Go 静态构建**（`CGO_ENABLED=0`） | GitHub Releases 发行包 / `build.sh` / `build.bat` | 录制 / 轻量弹幕 / 高光（运动+音频+弹幕）/ 上传 / 完整 Web 控制台 | ❌（纯 Go 桩自动关闭，单文件无动态库依赖） |
+| **CGO 完整构建**（`CGO_ENABLED=1`） | 从 `main` 自行编译 | 以上全部能力 + YOLOv8-pose 姿态语义门 + `hleval` 姿态推理/训练工具链 | ✅（需 `onnxruntime` + `yolov8n-pose.onnx`） |
 
 ## ✨ 核心特性
 
@@ -73,13 +73,13 @@
 
 ### 🌟 高光切片系统
 
-* **双因子智能判定**：录制切片落盘后离线分析，按「画面运动量 + 音频能量」加权评分（默认 0.8/0.2），综合分滑动平均平滑后按 z 分自适应判定活跃片段，自动裁出高光时刻，参数（灵敏度阈值、最短/单个最长时长、每片产出上限等）均可调。
+* **多因子智能判定**：录制切片落盘后离线分析，默认按「画面运动量 + 音频能量」（0.8/0.2）加权评分，并可选融合弹幕爆发密度（`highlight_danmaku_weight`），综合分滑动平均平滑后按 z 分自适应判定活跃片段，自动裁出高光时刻，参数（灵敏度阈值、最短/单个最长时长、每片产出上限等）均可调。
 * **「只传高光」模式**：开启后该主播原片不上传，远端只收高光片段，截图照常上传；全局开关 + 单主播两级覆盖，热生效不中断录制。
 * **删源安全闸与磁盘自保（v2.5.9）**：原片删除前必须经高光模块判定（被认领 / 有定论 / 上传凭证已确认），源片保留期可配。2026-10 修复了一个会把录制盘写满的死锁——认领时间被每轮扫描反复刷新导致 TTL 永不到期、失败次数没有硬上限导致坏片永远不算「定论」、损坏文件被反复重试。现在：认领改为**一次性租约**（不可刷新）、失败有**累计 12 次硬上限**、缺 moov / 数据损坏的切片**一次判死**；磁盘低于 `max(min_free_gb, 5GB)` 时高光**主动让路**（不再认领，上传完即删源），空间恢复后自动恢复。
 * **存储溢出护栏**：主落盘目录剩余空间低于 `min_free_gb` 时，新录制自动切到 `save_path_fallbacks` 白名单里剩余空间最大且达标的目录（绝不扫盘乱找），主目录恢复后自动切回；备选目录也见底时只告警、继续写主目录。
 * **离线评估工具 (`cmd/hleval`)**：对已录切片批量跑判定并输出 Precision/Recall/F1，用于参数校准与算法迭代。
 
-### 🧠 姿态语义门与全自动训练（pose-gate 分支）
+### 🧠 姿态语义门与全自动训练（CGO 可选）
 
 * **姿态语义门（修复"动作大但不是跳舞"误判）**：动作评分选出的候选段逐段抽帧（5fps）跑 YOLOv8-pose 人体姿态，按「检出率 + 关键点可见度 + 面部占比」三重语义判定，近景聊天 / 连麦 PK / 无人特效段直接砍除。269 片金标（14286 窗）定标：**精确率 69.7% / 召回率 91.6% / F1 0.792**，舞区主播高光非舞内容占比从 ~65% 压到 ~8%。
 * **全自动训练管线（无人工标注）**：新切片落盘 → 自动抽帧 + 姿态推理 → 自动预标入池（dance / closeup / none）→ 全池阈值网格重定标；自动标签与人工金标二分类一致率 79.3%。训练改为**手动/定时触发**（`hleval review-ingest` + `autogold-sweep`），幂等可续跑、断点不丢，结果写 `autogold_result.json` 供控制台展示。
@@ -197,6 +197,8 @@ https://live.bilibili.com/8888,主播:B站主播,截图间隔:30,水印:0,高光
 | `时段:` | `HH:MM-HH:MM` | 录制时间窗（支持跨午夜，按服务器本地时间），窗口外只探测不录制 |
 | `高光:` | `1` / `0` | 强制开 / 关本主播自动高光提取，缺省跟随全局 |
 | `只传高光:` | `1` / `0` | 原片不上传只收高光片段，分析结束后本地原片自动清理 |
+| `过滤词:` | `词1\|词2` | 单主播专属标题黑名单关键词（竖线 `\|` 分隔，命中跳过录制） |
+| `弹幕:` | `1` / `0` | 强制开 / 关本主播轻量弹幕录制（`.xml` + 自动 `.ass` 字幕），缺省跟随全局 |
 
 所有后缀均可在 Web 控制台「任务详情」抽屉中点选修改，自动回写名单文件。
 
@@ -206,7 +208,7 @@ https://live.bilibili.com/8888,主播:B站主播,截图间隔:30,水印:0,高光
 
 ### 1. 环境准备
 
-1. **Go 语言环境** [Go 1.20+](https://go.dev/dl/)。
+1. **Go 语言环境** [Go 1.25+](https://go.dev/dl/)。
 2. **FFmpeg（⚠️ 必须）**：内置录制引擎与截帧高度依赖系统 FFmpeg 进程。
    * **Windows**：下载预编译版并将 `ffmpeg.exe` 置于环境变量 `Path`，或直接放在编译产物同级目录。
    * **Linux**：`sudo apt install ffmpeg`（Debian/Ubuntu）或 `sudo yum install ffmpeg`（CentOS）。
@@ -228,16 +230,16 @@ go build -o uploader ./cmd/uploader
 
 > 仓库自带 `build.bat`（Windows 交叉编译双平台）与 `build.sh` 脚本。
 >
-> **姿态语义门（pose-gate 分支）**：需要 CGO 构建——
+> **姿态语义门（CGO 可选）**：直接基于 `main` 启用 CGO 构建即可——
 >
 > ```bash
 > CGO_ENABLED=1 CC=<gcc> go build -o uploader ./cmd/uploader
 > ```
 >
-> 同时需 onnxruntime 1.30 动态库 + `yolov8n-pose.onnx` 模型置于工作目录
+> 同时需 onnxruntime 1.30+ 动态库 + `yolov8n-pose.onnx` 模型置于工作目录
 > （路径可在 `config.json` 的 `builtin.highlight_pose_gate` 配置）。
-> 纯 Go 构建（`CGO_ENABLED=0`）自动剔除姿态门，服务器部署与回退流程见
-> [docs/POSE_GATE_SERVER_RUNBOOK.md](docs/POSE_GATE_SERVER_RUNBOOK.md)。
+> 纯 Go 构建（`CGO_ENABLED=0`）自动剔除姿态门，详细配置与验证方法见
+> [docs/pose-gate-usage.md](docs/pose-gate-usage.md)。
 
 ### 3. 启动服务
 
@@ -249,8 +251,9 @@ go build -o uploader ./cmd/uploader
 
 | 参数标志 | 默认值 | 说明 |
 | --- | --- | --- |
-| `-dirs` | *(必填)* | 监听扫描的本地目录（多个用英文逗号 `,` 分隔） |
+| `-dirs` | *(可选)* | 监听扫描的本地目录（多个用英文逗号 `,` 分隔，留空则读取 `config.json` 中的 `dirs`） |
 | `-server` | `http://127.0.0.1:5244` | 远端 OpenList/AList 服务器 API 地址 |
+| `-remote-base` | `/home` | OpenList 远端存储挂载根目录（如 `/home`、`/百度网盘`、`/`） |
 | `-workers` | `3` | 并发上传线程数 |
 | `-rate` | `0` | 全天候强制限速（MB/s，0 = 启用日夜分段限速） |
 | `-day-rate` | `20` | 日间时段 (08:00–23:00) 限速（MB/s） |
@@ -261,6 +264,7 @@ go build -o uploader ./cmd/uploader
 | `-live-config` | `/home/live/.../URL_config.ini` | 外置引擎录制名单路径（双引擎模式） |
 | `-recorder-container` | `douyinliverecorder-app-1` | 外置引擎 Docker 容器名 |
 | `-recorder-config` | *(空)* | 外置引擎主配置文件（config.ini）路径 |
+| `-version` | `false` | 打印版本号与构建时间后退出 |
 
 ### 4. 访问控制台
 
@@ -330,7 +334,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-w -s" -o uploader ./cm
 
 * **Backend (服务端)**：Go（原生 `net/http`、协程调度、`atomic`/`sync.Map` 无锁聚合），Gorilla WebSocket，`gopsutil` 硬件探针。
 * **Frontend (前端 UI)**：Vue.js 3（Composition API），手写组件库（零第三方 UI 框架依赖），ECharts，Axios 加密拦截器。
-* **Highlight (高光分析)**：FFmpeg 抽帧提特征 → 运动/音频双因子评分 → z 分自适应判定 → （pose-gate 分支）YOLOv8-pose 姿态语义门后置过滤；另有 VideoMAE 语义特征探测工具（`hleval videomae-probe`）用于特征迭代，纯 Go + 可选 cgo，离线后处理不占录制链路。
+* **Highlight (高光分析)**：FFmpeg 抽帧提特征 → 运动/音频/可选弹幕多因子评分 → z 分自适应判定 → （CGO 构建可选）YOLOv8-pose 姿态语义门后置过滤；另有 VideoMAE 语义特征探测工具（`hleval videomae-probe`）用于特征迭代，纯 Go + 可选 cgo，离线后处理不占录制链路。
 * **Data (数据持久化)**：本地 `.db` / `.json` 文件存储指纹库与成功记录（原子写盘、启动恢复），无外部数据库依赖。
 
 ---
