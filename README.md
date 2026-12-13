@@ -139,6 +139,37 @@ hleval metrics -csv features.csv -th 1.2 -ml 8 -gap 12 -minac1 0.15
 * **实时日志投射**：后端标准输出拦截清洗后实时投射前端，多条件检索、**服务端分页**（`page`/`limit`，单页上限 500 条）、`.log` 一键导出。
 * **硬件资源探针**：磁盘剩余空间与 FFmpeg 进程物理内存（RSS）实时下发，录制不再"盲盒"。
 
+### 🖥️ 彩色命令行 & 交互式提示符客户端（`ucli`）
+
+不想打开浏览器，或习惯在 SSH / Windows Terminal 下直接运维？项目内置独立的纯 Go 彩色 CLI 客户端 `ucli`（`cmd/ucli`），通过 REST API 与 `/ws/live` 远程控制后台 `uploader`，**不接管终端全屏、输出可自由滚动复制、随时打开退出不影响 7×24 录制**：
+
+* **两种丝滑用法**：
+  * **极简短命令直达**：`ucli st`（总览）、`ucli ls`（直播列表）、`ucli up`（上传队列）、`ucli hl`（高光）、`ucli log -f`（实时日志）、`ucli ck`（凭证）、`ucli cfg`（配置）、`ucli pause/resume/flags`（单主播操控，**不写主播名自动在当前行内弹出模糊搜索列表**）；全部支持 `--json`、管道、非 TTY 自动去色、`--ascii` 降级与 Shell 动态补全。
+  * **交互式命令提示符（直接运行 `ucli`）**：不进 AltScreen，在原生终端流里提供 `ucli (profile) ❯ ` 提示符，支持 **Tab 智能补全、↑/↓ 持久化历史、中文行内编辑**，连续输入短命令即可操作，所有输出直接留在终端缓冲区随便划选复制。
+* **完整对齐 Web 控制台**：覆盖登录/多服务器 Profile、系统启停/重扫、内置直播间增删改与单主播 12 项参数、内置录制设置（RMW 防覆盖）、高光实时队列与缩略图、姿态训练 8s 热力时间轴与最佳门应用、上传队列/历史、实时日志与加密导出、多平台 Cookie 健康与设置、外置容器与名单、系统配置（RMW + OpenList 路径预检）。
+* **安全与兼容**：透明协商 RSA-2048 + AES-256-GCM 加密通道（服务端重启自动重握手）；多服务器令牌以 `0600` 权限落盘；`cfg` / `ck` 默认脱敏（含 `--json`），仅 `--reveal` 显示原文。
+
+```bash
+# 登录并保存 Profile（默认按主机名生成，可用 --name 自定义多台机器名）
+ucli login -s http://127.0.0.1:8888 -u admin
+
+# 日常极简短命令速查
+ucli st                        # 运行总览 + 队列 + 监控目录 + 7 日趋势
+ucli ls -w                     # 直播间列表（-w 实时行内刷新）
+ucli flags                     # 行内模糊选主播 → 直接编辑 12 项参数
+ucli pause                     # 行内模糊选主播 → 一键暂停
+ucli log -f --level error      # 实时跟踪日志
+ucli up -w                     # 实时上传进度条
+ucli hl                        # 高光三阶段管线状态
+ucli pose                      # 姿态训练池概况与 TOP10 阈值
+ucli cfg set workers 4         # RMW 修改系统配置（完整保留其余字段）
+
+# 无参数启动交互式命令提示符（不占全屏，Tab 补全，↑/↓ 翻历史，exit 退出）
+ucli
+```
+
+完整功能使用手册见 [docs/ucli-usage.md](docs/ucli-usage.md)，架构与设计文档见 [docs/cli-implementation-guide.md](docs/cli-implementation-guide.md)。
+
 ### 📧 自动化通知与机器人
 
 * **多通道推送**：微信（Server 酱）、Telegram Bot、SMTP 邮件周期报告，开播/下播/Cookie 告警/录制事件全量可推送。
@@ -223,9 +254,11 @@ go mod tidy
 
 # Windows
 go build -o uploader.exe ./cmd/uploader
+go build -o ucli.exe ./cmd/ucli
 
 # Linux / macOS
 go build -o uploader ./cmd/uploader
+go build -o ucli ./cmd/ucli
 ```
 
 > 仓库自带 `build.bat`（Windows 交叉编译双平台）与 `build.sh` 脚本。

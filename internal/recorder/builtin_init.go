@@ -202,6 +202,7 @@ func InitBuiltinRecorder(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/builtin_recorder/cookies", apiRecorderCookies)
 	mux.HandleFunc("/api/v1/builtin_recorder/cookies/health", apiCookieHealth)
 	mux.HandleFunc("/api/v1/builtin_recorder/add", apiRecorderAdd)
+	mux.HandleFunc("/api/v1/builtin_recorder/tasks", apiRecorderTasks)
 	mux.HandleFunc("/api/v1/builtin_recorder/control", apiRecorderControl)
 	mux.HandleFunc("/api/v1/builtin_recorder/control_all", apiRecorderControlAll)
 	mux.HandleFunc("/api/v1/builtin_recorder/stats", apiRecorderStats)
@@ -271,6 +272,16 @@ func GetBuiltinRecorderTasks() []BuiltinTaskStatus {
 	})
 
 	return list
+}
+
+// apiRecorderTasks GET /api/v1/builtin_recorder/tasks
+// 与 WS 的 builtinTasks 推送同源，供 ucli 这类不常驻 WS 的客户端按需拉取。
+func apiRecorderTasks(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		hookJSONErr(w, r, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	hookJSONOK(w, r, GetBuiltinRecorderTasks())
 }
 
 // ==========================================

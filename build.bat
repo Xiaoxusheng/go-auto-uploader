@@ -37,7 +37,12 @@ set GOARCH=amd64
 set CGO_ENABLED=0
 go build -trimpath -ldflags="-s -w" -o release/uploader.exe ./cmd/uploader
 if %errorlevel% neq 0 (
-    echo [错误] Windows 平台编译失败！
+    echo [错误] Windows 平台 uploader 编译失败！
+    goto :error
+)
+go build -trimpath -ldflags="-s -w" -o release/ucli.exe ./cmd/ucli
+if %errorlevel% neq 0 (
+    echo [错误] Windows 平台 ucli 编译失败！
     goto :error
 )
 
@@ -45,7 +50,7 @@ if %errorlevel% neq 0 (
 :: 编译 Linux 平台可执行文件
 :: 配置 GOOS=linux 和 GOARCH=amd64
 :: 此处同样采用最高级别的体积压缩与静态链接策略，方便直接部署至 Linux 服务器
-:: 输出名称: uploader
+:: 输出名称: uploader / ucli
 :: ---------------------------------------------------------
 echo [3/3] 正在全速编译 Linux (amd64) 平台...
 set GOOS=linux
@@ -53,7 +58,12 @@ set GOARCH=amd64
 set CGO_ENABLED=0
 go build -trimpath -ldflags="-s -w" -o release/uploader ./cmd/uploader
 if %errorlevel% neq 0 (
-    echo [错误] Linux 平台编译失败！
+    echo [错误] Linux 平台 uploader 编译失败！
+    goto :error
+)
+go build -trimpath -ldflags="-s -w" -o release/ucli ./cmd/ucli
+if %errorlevel% neq 0 (
+    echo [错误] Linux 平台 ucli 编译失败！
     goto :error
 )
 

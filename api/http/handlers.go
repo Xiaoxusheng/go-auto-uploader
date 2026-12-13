@@ -147,6 +147,12 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 	s.sendJSONSuccess(w, r, buildQueueData())
 }
 
+// handleStatsTrend 近 7 日上传趋势与主播 Top5 排行。
+// 数据与 WS 的 statsTrend 推送同源，供 ucli 这类不常驻 WS 的客户端按需拉取。
+func (s *Server) handleStatsTrend(w http.ResponseWriter, r *http.Request) {
+	s.sendJSONSuccess(w, r, buildStatsTrendData())
+}
+
 func (s *Server) handleLiveTasks(w http.ResponseWriter, r *http.Request) {
 	tasks := make([]map[string]interface{}, 0)
 	cutoff := time.Now().Add(-30 * time.Minute)

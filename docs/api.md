@@ -20,6 +20,7 @@ Header：`Authorization: Bearer <token>` 或 `?token=`
 | 方法 | 路径 |
 |------|------|
 | GET | `/api/v1/status` |
+| GET | `/api/v1/stats/trend` | 近 7 日上传趋势 + 主播占用 TOP 5（CLI 一次性快照） |
 | GET | `/api/v1/tasks/live` |
 | GET | `/api/v1/tasks/history` |
 | GET | `/api/v1/tasks/queue` |
@@ -35,6 +36,7 @@ Header：`Authorization: Bearer <token>` 或 `?token=`
 | GET | `/api/v1/recorder/status` |
 | GET | `/api/v1/recorder/control?action=start\|stop\|restart` |
 | GET | `/api/v1/recorder/logs` |
+| GET | `/api/v1/builtin_recorder/tasks` | 内置引擎当前任务快照（CLI 一次性拉取） |
 | GET/POST | `/api/v1/builtin_recorder/*` |
 | GET | `/ws/live` |
 

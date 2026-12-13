@@ -2,11 +2,13 @@
 set -e
 
 APP_NAME="uploader"
+CLI_NAME="ucli"
 
-echo "Building binary..."
+echo "Building binaries..."
 
-CGO_ENABLED=0 go build -o "$APP_NAME" -ldflags "-w -s" ./cmd/uploader
+CGO_ENABLED=0 go build -trimpath -o "$APP_NAME" -ldflags "-w -s" ./cmd/uploader
+CGO_ENABLED=0 go build -trimpath -o "$CLI_NAME" -ldflags "-w -s" ./cmd/ucli
 
 echo "Build success!"
-echo "Binary: ./$APP_NAME"
-ls -lh "./$APP_NAME"
+echo "Binaries: ./$APP_NAME ./$CLI_NAME"
+ls -lh "./$APP_NAME" "./$CLI_NAME"

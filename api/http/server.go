@@ -170,7 +170,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		CtlRelogin: s.handleControlRelogin, CtlRescan: s.handleControlRescan,
 		CtlClearFail: s.handleControlClearFailQueue, CtlRetryFail: s.handleControlRetryFailQueue,
 		CtlClearSuccess: s.handleControlClearSuccessQueue,
-		DirsStatus:      s.handleDirsStatus, Config: s.handleConfig, ConfigCheckRemotePath: s.handleCheckRemotePath,
+		DirsStatus:      s.handleDirsStatus, StatsTrend: s.handleStatsTrend, Config: s.handleConfig, ConfigCheckRemotePath: s.handleCheckRemotePath,
 		Logs: s.handleLogs, LogsDownload: s.handleLogsDownload,
 		Streamers: s.handleStreamers, ActiveStreamers: s.handleActiveStreamers, Cookies: s.handleCookies,
 		HighlightLive: s.handleHighlightLive, HighlightThumb: s.handleHighlightThumb,

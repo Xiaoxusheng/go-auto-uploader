@@ -9,11 +9,14 @@ cmd/uploader (package main)
   ├── main.go              flag + app.Run
   └── webglue.go           httpapi.Server + bots/recorder 装配
 
+cmd/ucli (package main)    独立彩色 CLI & 交互式提示符客户端（经 REST + /ws/live 远控）
+
 web/                       //go:embed index.html
 
 api/http                   Server + REST/WS Handler
 
 internal/
+  ├── cli                  ucli 客户端实现（profile / client / theme / forms / cmd）
   ├── app                  生命周期单源：Run/Scan/Upload/Report/Streamers/Notify/Hubs
   ├── bots                 Telegram / QQ 机器人（StatusFn/QueueFn 注入）
   ├── config               配置单源 Store（含 rate 手动限速）

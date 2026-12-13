@@ -16,6 +16,7 @@ type Routes struct {
 	History               http.HandlerFunc
 	Queue                 http.HandlerFunc
 	DirsStatus            http.HandlerFunc
+	StatsTrend            http.HandlerFunc
 	Config                http.HandlerFunc
 	ConfigCheckRemotePath http.HandlerFunc
 	Logs                  http.HandlerFunc
@@ -68,6 +69,7 @@ func Register(mux *http.ServeMux, r Routes) {
 	mux.HandleFunc("/api/v1/control/retry-fail-queue", r.CtlRetryFail)
 	mux.HandleFunc("/api/v1/control/clear-success-queue", r.CtlClearSuccess)
 	mux.HandleFunc("/api/v1/dirs/status", r.DirsStatus)
+	mux.HandleFunc("/api/v1/stats/trend", r.StatsTrend)
 	mux.HandleFunc("/api/v1/config", r.Config)
 	if r.ConfigCheckRemotePath != nil {
 		mux.HandleFunc("/api/v1/config/check-remote-path", r.ConfigCheckRemotePath)

@@ -1,5 +1,13 @@
 # 📝 Go Auto Uploader 迭代更新日志 (Changelog)
 
+### [Unreleased] (ucli Colored CLI & Interactive Command Shell)
+
+#### 🖥️ 新增彩色命令行 & 交互式提示符客户端（`cmd/ucli`）
+* **通信与安全底座（`internal/cli/profile` / `internal/cli/client` / `internal/cli/theme`）**：支持多服务器 Profile 管理与 `0600` 令牌存储；透明对接服务端明文与 RSA-2048 OAEP + AES-256-GCM 加密通道（含加密开关实时感知、会话失效自动重握手及并发单飞换钥）；支持 `/ws/live` Header 鉴权、心跳测速与指数退避重连；配色清爽克制，无杂乱边框（直接支持终端鼠标划选复制），顺滑双线进度条 `━/─` 彻底规避 SSH 空心方块，自动适配明暗终端、非 TTY 去色、`--no-color` 与 `--ascii` 降级。
+* **极简短命令 + 缺参行内模糊选择（`internal/cli/cmd` / `internal/cli/forms`）**：完整对齐 Web 控制台全部功能（`st`/`ls`/`add`/`pause`/`resume`/`probe`/`cut`/`rm`/`flags`/`stats`/`up`/`hist`/`hl`/`log`/`ck`/`ext`/`pose`/`cfg`/`ctl`/`use`/`profile`/`completion`）；高频父命令不带子命令直接输出核心视图，单主播/平台/Profile/系统控制等命令不写目标时在当前终端行内自动弹出带关键词过滤的模糊选择列表；所有写配置路径均采用 Read-Modify-Write 与回读核对，`cfg` / `ck` 默认全脱敏（含 `--json`）。
+* **原生交互式命令提示符（REPL，不占全屏）**：无参运行 `ucli` 在原生终端流里进入 `ucli (profile) ❯ ` 提示符，支持 UTF-8 中文行内编辑、`Tab` 智能补全（短命令/子命令/Flag/在线主播/Profile/配置键）、`↑/↓` 持久化历史、`Ctrl+C` 仅中断当前监控流回到提示符，输出可自由滚屏复制。
+* **服务端只读接口与构建集成**：新增 2 个只读 GET 路由（`GET /api/v1/builtin_recorder/tasks`、`GET /api/v1/stats/trend`）供 CLI 一次性快照拉取（旧版服务端 404 时客户端自动回退 WS 首帧）；`build.sh`、`build.bat` 与 GitHub Actions CI 矩阵同步构建并发布 `ucli` 静态单文件产物。
+
 ### [v2.6.0] - 2026-12-07 (OpenList Custom Root, Danmaku XML/ASS & Recorder Hardening)
 
 #### ☁️ 自定义 OpenList 远端上传根目录（Fixes #3）

@@ -63,32 +63,46 @@ jobs:
       - name: Go mod tidy
         run: go mod tidy
 
-      # 入口在 ./cmd/uploader，仓库根目录没有 .go 文件，
+      # 入口在 ./cmd/uploader 与 ./cmd/ucli，仓库根目录没有 .go 文件，
       # 必须显式指定包路径，否则报 "no Go files in ..."。
       - name: Build
         shell: bash
         run: |
           # 确定文件名
           BIN_NAME="uploader"
+          CLI_NAME="ucli"
           if [ "${{ matrix.os }}" = "windows" ]; then
             BIN_NAME="uploader.exe"
+            CLI_NAME="ucli.exe"
           fi
-          
-          # 编译并注入版本号和时间
+          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # 编译服务端并注入版本号和时间
           CGO_ENABLED=0 GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} \
-          go build -trimpath -ldflags "-w -s -X main.Version=${{ github.ref_name }} -X main.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          go build -trimpath -ldflags "-w -s -X main.Version=${{ github.ref_name }} -X main.BuildTime=${BUILD_TIME}" \
           -o "$BIN_NAME" ./cmd/uploader
+
+          # 编译彩色 CLI / TUI 客户端 ucli
+          CGO_ENABLED=0 GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} \
+          go build -trimpath -ldflags "-w -s -X main.version=${{ github.ref_name }} -X main.buildTime=${BUILD_TIME}" \
+          -o "$CLI_NAME" ./cmd/ucli
 
           # 打包并生成 checksum
           PKG_NAME="uploader-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
           tar -czf "$PKG_NAME" "$BIN_NAME"
           sha256sum "$PKG_NAME" > "$PKG_NAME.sha256"
 
+          CLI_PKG_NAME="ucli-${{ matrix.os }}-${{ matrix.arch }}.tar.gz"
+          tar -czf "$CLI_PKG_NAME" "$CLI_NAME"
+          sha256sum "$CLI_PKG_NAME" > "$CLI_PKG_NAME.sha256"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: uploader-${{ matrix.os }}-${{ matrix.arch }}
-          path: uploader-*.tar.gz*
+          name: release-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            uploader-*.tar.gz*
+            ucli-*.tar.gz*
 
   release:
     name: Auto Release
