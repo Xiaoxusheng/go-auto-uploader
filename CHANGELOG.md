@@ -1,12 +1,19 @@
 # 📝 Go Auto Uploader 迭代更新日志 (Changelog)
 
-### [Unreleased] (ucli Colored CLI & Interactive Command Shell)
+### [v2.7.0] - 2026-12-13 (ucli Colored CLI & Docker Deployment)
 
 #### 🖥️ 新增彩色命令行 & 交互式提示符客户端（`cmd/ucli`）
 * **通信与安全底座（`internal/cli/profile` / `internal/cli/client` / `internal/cli/theme`）**：支持多服务器 Profile 管理与 `0600` 令牌存储；透明对接服务端明文与 RSA-2048 OAEP + AES-256-GCM 加密通道（含加密开关实时感知、会话失效自动重握手及并发单飞换钥）；支持 `/ws/live` Header 鉴权、心跳测速与指数退避重连；配色清爽克制，无杂乱边框（直接支持终端鼠标划选复制），顺滑双线进度条 `━/─` 彻底规避 SSH 空心方块，自动适配明暗终端、非 TTY 去色、`--no-color` 与 `--ascii` 降级。
 * **极简短命令 + 缺参行内模糊选择（`internal/cli/cmd` / `internal/cli/forms`）**：完整对齐 Web 控制台全部功能（`st`/`ls`/`add`/`pause`/`resume`/`probe`/`cut`/`rm`/`flags`/`stats`/`up`/`hist`/`hl`/`log`/`ck`/`ext`/`pose`/`cfg`/`ctl`/`use`/`profile`/`completion`）；高频父命令不带子命令直接输出核心视图，单主播/平台/Profile/系统控制等命令不写目标时在当前终端行内自动弹出带关键词过滤的模糊选择列表；所有写配置路径均采用 Read-Modify-Write 与回读核对，`cfg` / `ck` 默认全脱敏（含 `--json`）。
 * **原生交互式命令提示符（REPL，不占全屏）**：无参运行 `ucli` 在原生终端流里进入 `ucli (profile) ❯ ` 提示符，支持 UTF-8 中文行内编辑、`Tab` 智能补全（短命令/子命令/Flag/在线主播/Profile/配置键）、`↑/↓` 持久化历史、`Ctrl+C` 仅中断当前监控流回到提示符，输出可自由滚屏复制。
 * **服务端只读接口与构建集成**：新增 2 个只读 GET 路由（`GET /api/v1/builtin_recorder/tasks`、`GET /api/v1/stats/trend`）供 CLI 一次性快照拉取（旧版服务端 404 时客户端自动回退 WS 首帧）；`build.sh`、`build.bat` 与 GitHub Actions CI 矩阵同步构建并发布 `ucli` 静态单文件产物。
+
+#### 🐳 新增纯 Go 多阶段 Docker / Docker Compose 部署支持
+* **开箱即用容器化配置**：新增多阶段 [`Dockerfile`](Dockerfile)（`CGO_ENABLED=0`，兼容 `linux/amd64` 与 `linux/arm64`）、[`docker-compose.yml`](docker-compose.yml)、[`docker/entrypoint.sh`](docker/entrypoint.sh) 与白名单式 [`.dockerignore`](.dockerignore)，运行层内置 `uploader`、`ucli`、`ffmpeg`/`ffprobe`、`procps`、文泉驿中文字体、`tini` 与 `/api/v1/sec/pubkey` 健康检查。
+* **生产安全与持久化细节**：`stop_grace_period: 30s` 对齐录制 `15s` 优雅停机窗口防坏片；支持 `PUID`/`PGID` 非 root 降权运行（不对海量录像目录递归 `chown`）；整目录挂载 `/app/work` 保障 `config.json` / `builtin_urls.txt` 原子写与热重载，持久化 `ucli` 登录态，并默认配置 `host.docker.internal` 映射以互通宿主机 OpenList 与代理；补充完整 Docker 部署与裸机迁移指南至 [`docs/deployment.md`](docs/deployment.md)。
+
+#### 📝 文档整理
+* 修正 `README.md` 已合并 `pose-gate` 分支说明并修复失效文档链接。
 
 ### [v2.6.0] - 2026-12-07 (OpenList Custom Root, Danmaku XML/ASS & Recorder Hardening)
 
