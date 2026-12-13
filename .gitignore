@@ -131,3 +131,4 @@ generated-images/
 _ui_shots/
 标注包_*/
 /*.pdf
+docker-data/

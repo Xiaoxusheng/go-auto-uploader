@@ -1,0 +1,23 @@
+# 默认忽略仓库全部内容，仅通过下方白名单放行构建所需源码，
+# 严防本地录像（downloads/）、配置与 Cookie（config.json / *.bak）、模型、缓存等进入镜像构建上下文。
+*
+
+!go.mod
+!go.sum
+!api
+!api/**
+!cmd
+!cmd/**
+!internal
+!internal/**
+!web
+!web/**
+!docker
+!docker/**
+
+# 排除源码目录内可能残留的临时或测试产物
+**/*.test
+**/*.out
+**/*.prof
+**/.DS_Store
+**/Thumbs.db

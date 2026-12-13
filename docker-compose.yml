@@ -1,0 +1,57 @@
+services:
+  uploader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: "${APP_VERSION:-docker}"
+        # 国内服务器如拉取 Go 模块较慢，可取消下面注释启用镜像代理：
+        # GOPROXY: "https://goproxy.cn,direct"
+    image: go-auto-uploader:local
+    container_name: go-auto-uploader
+    restart: unless-stopped
+    # 对齐 internal/app/run.go 的 15s 优雅停机窗口（向 FFmpeg 发 q 等待封装收尾），
+    # 防止 docker compose restart/down 按默认 10s 强杀导致分片损坏。
+    stop_grace_period: 30s
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 宿主机目录归属 UID/GID（默认 1000:1000 非 root 运行；若需兼容现有 root 目录可设为 0）
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      WEB_PORT: "8080"
+      # 录制 Twitch / SOOP 等海外平台时可按需开启代理：
+      # HTTP_PROXY: "http://host.docker.internal:7890"
+      # HTTPS_PROXY: "http://host.docker.internal:7890"
+      # NO_PROXY: "127.0.0.1,localhost"
+    # 允许容器内通过 http://host.docker.internal:5244 访问宿主机上的 OpenList 或代理服务
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 运行工作目录（整目录挂载，保障 config.json 与 builtin_urls.txt 原子写及 3s 热重载）
+      # 内含 config.json、builtin_urls.txt、data/、covers/ 与 ucli 登录配置
+      - ./docker-data/work:/app/work
+      # 录制落盘与上传扫描目录（默认 save_path=./downloads 与 -dirs ./downloads 自动对齐）
+      # 生产环境建议指向宿主机大容量数据盘，例如：/mnt/data/live:/app/work/downloads
+      - ./docker-data/downloads:/app/work/downloads
+      # 如需配置存储溢出护栏备选盘，可追加挂载并在 Web 控制台填入 ./downloads2：
+      # - /mnt/disk2/live:/app/work/downloads2
+      # 如需替换内置水印中文字体（默认文泉驿微米黑），取消下面注释：
+      # - ./font.ttf:/usr/local/bin/font.ttf:ro
+    command:
+      - /usr/local/bin/uploader
+      - -dirs
+      - ./downloads
+      - -web-port
+      - "8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    # 提高文件描述符上限，防止多路并发录制 + 上传触发 EMFILE
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
