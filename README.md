@@ -308,6 +308,45 @@ go build -o ucli ./cmd/ucli
 
 ---
 
+## 🐳 Docker / Docker Compose 部署（推荐）
+
+仓库提供纯 Go 轻量多阶段 [Dockerfile](Dockerfile) 与开箱即用的 [docker-compose.yml](docker-compose.yml)（`CGO_ENABLED=0`，原生兼容 `linux/amd64` 与 `linux/arm64`），已内置 `uploader`、`ucli`、`ffmpeg`/`ffprobe`、`procps`、文泉驿中文字体、`tini`、健康检查与 `30s` 优雅停机保护：
+
+```bash
+git clone https://github.com/Xiaoxusheng/go-auto-uploader.git
+cd go-auto-uploader
+
+# 构建并后台启动
+docker compose up -d --build
+# 国内服务器若拉取 Go 模块较慢，可先指定代理构建再启动：
+# docker compose build --build-arg GOPROXY=https://goproxy.cn,direct && docker compose up -d
+
+# 查看实时日志与容器健康状态
+docker compose logs -f
+docker compose ps
+```
+
+启动后访问 `http://<服务器IP>:8080`（可通过 `HOST_PORT=8888 docker compose up -d` 自定义宿主机端口），首次登录默认账号/密码为 `admin` / `admin`，请及时修改。
+
+#### 关键目录挂载
+
+| 容器路径 | 默认宿主机目录 | 说明 |
+| --- | --- | --- |
+| `/app/work` | `./docker-data/work` | 整目录存放 `config.json`、`builtin_urls.txt`、`data/`、`covers/` 与 `ucli` 登录态（**勿单文件挂载 `config.json` 或 `builtin_urls.txt`**，二者走同目录原子写） |
+| `/app/work/downloads` | `./docker-data/downloads` | 录像落盘与上传扫描目录（建议生产改为宿主机大容量数据盘，如 `/mnt/data/live:/app/work/downloads`） |
+
+#### 容器内使用 `ucli`
+
+```bash
+docker exec -it go-auto-uploader ucli login -s http://127.0.0.1:8080 -u admin
+docker exec -it go-auto-uploader ucli st
+docker exec -it go-auto-uploader ucli          # 进入交互式命令提示符
+```
+
+> 宿主机 OpenList/代理互通（`host.docker.internal` / `host` 网络）、从旧裸机迁移与权限说明、自定义水印字体及升级流程，详见 [docs/deployment.md](docs/deployment.md)。
+
+---
+
 ## 🔧 生产部署（Linux systemd）
 
 ```bash
