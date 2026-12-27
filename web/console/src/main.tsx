@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import * as Tooltip from '@radix-ui/react-tooltip'
 import 'misans/lib/Normal/MiSansVF.min.css'
 import Grid from 'kubai-icons-react/line/icons/layout-grid'
 import Radio from 'kubai-icons-react/line/icons/radio'
@@ -91,19 +92,29 @@ function Navigation({ state, act }: { state: NavData; act: Action }) {
     obs.observe(nav)
     return () => obs.disconnect()
   }, [mobile, active, state.active])
-  const iconButton = (key: string, label: string, Icon: typeof Grid) => (
-    <button
-      type="button"
-      data-kubai-trigger=""
-      className="ux-icon"
-      title={label}
-      aria-label={label}
-      onClick={() => act(key)}
-    >
-      <Icon size={19} trigger={reduced ? 'none' : 'parent'} />
-    </button>
+  const iconButton = (key: string, label: string, Icon: typeof Grid, shortcut?: string) => (
+    <Tooltip.Root>
+      <Tooltip.Trigger asChild>
+        <button
+          type="button"
+          data-kubai-trigger=""
+          className="ux-icon"
+          aria-label={label}
+          onClick={() => act(key)}
+        >
+          <Icon size={19} trigger={reduced ? 'none' : 'parent'} />
+        </button>
+      </Tooltip.Trigger>
+      <Tooltip.Portal>
+        <Tooltip.Content className="rx-tooltip" sideOffset={8} collisionPadding={10}>
+          <span>{label}</span>
+          {shortcut ? <kbd className="rx-tip-kbd">{shortcut}</kbd> : null}
+        </Tooltip.Content>
+      </Tooltip.Portal>
+    </Tooltip.Root>
   )
   return (
+    <Tooltip.Provider delayDuration={260} skipDelayDuration={120}>
     <div className="ux-header tw:flex tw:items-center">
       <button
         type="button"
@@ -180,22 +191,32 @@ function Navigation({ state, act }: { state: NavData; act: Action }) {
         })}
       </div>
       <div className="ux-actions tw:ml-auto tw:flex tw:items-center tw:gap-1">
-        <span
-          className={
-            'ux-signal tw:flex tw:items-center tw:gap-[7px] tw:mr-[9px] tw:whitespace-nowrap tw:text-[12px] tw:text-muted' +
-            (state.connected ? ' online' : '')
-          }
-          title={state.hint}
-        >
-          <i />
-          {state.signal}
-        </span>
-        {iconButton('search', '全局搜索 (Ctrl + K)', Search)}
+        <Tooltip.Root>
+          <Tooltip.Trigger asChild>
+            <span
+              tabIndex={0}
+              className={
+                'ux-signal tw:flex tw:items-center tw:gap-[7px] tw:mr-[9px] tw:whitespace-nowrap tw:text-[12px] tw:text-muted' +
+                (state.connected ? ' online' : '')
+              }
+            >
+              <i />
+              {state.signal}
+            </span>
+          </Tooltip.Trigger>
+          <Tooltip.Portal>
+            <Tooltip.Content className="rx-tooltip" sideOffset={8} collisionPadding={10}>
+              <span>{state.hint}</span>
+            </Tooltip.Content>
+          </Tooltip.Portal>
+        </Tooltip.Root>
+        {iconButton('search', '全局搜索', Search, 'Ctrl K')}
         {iconButton('theme', state.dark ? '切换到浅色模式' : '切换到深色模式', state.dark ? Sun : Moon)}
         {iconButton('settings', '上传与引擎', Settings)}
         {!mobile && iconButton('logout', '退出登录', Logout)}
       </div>
     </div>
+    </Tooltip.Provider>
   )
 }
 

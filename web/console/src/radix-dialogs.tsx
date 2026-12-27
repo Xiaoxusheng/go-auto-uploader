@@ -127,17 +127,20 @@ export function RoomDetailDrawer({
 }) {
   const [tab, setTab] = useState<'status' | 'policy' | 'uploads'>('status')
   const [draft, setDraft] = useState<RoomPolicyDraft>(state.policy)
+  const [unsavedWarn, setUnsavedWarn] = useState(false)
   const recordKey = state.record ? `${state.record.platform}_${state.record.room_id}` : ''
 
   useEffect(() => {
     if (state.visible) {
       setDraft(state.policy)
+      setUnsavedWarn(false)
     }
   }, [state.visible, recordKey, state.policy])
 
   useEffect(() => {
     if (state.visible) {
       setTab('status')
+      setUnsavedWarn(false)
     }
   }, [recordKey, state.visible])
 
@@ -152,6 +155,20 @@ export function RoomDetailDrawer({
     })
     return keys
   }, [draft, state.policy])
+
+  useEffect(() => {
+    if (!dirtyKeys.length && unsavedWarn) setUnsavedWarn(false)
+  }, [dirtyKeys.length, unsavedWarn])
+
+  function requestClose() {
+    if (dirtyKeys.length > 0 && !unsavedWarn) {
+      setTab('policy')
+      setUnsavedWarn(true)
+      return
+    }
+    setUnsavedWarn(false)
+    onAction({ type: 'close' })
+  }
 
   function submitPolicy() {
     if (!dirtyKeys.length || state.savingPolicy) return
@@ -169,12 +186,29 @@ export function RoomDetailDrawer({
     <Dialog.Root
       open={Boolean(state.visible && rec)}
       onOpenChange={(open) => {
-        if (!open) onAction({ type: 'close' })
+        if (!open) requestClose()
       }}
     >
       <Dialog.Portal>
         <Dialog.Overlay className="rx-overlay rx-sheet-overlay" />
-        <Dialog.Content className="rx-sheet-content" aria-describedby={undefined}>
+        <Dialog.Content
+          className="rx-sheet-content"
+          aria-describedby={undefined}
+          onEscapeKeyDown={(e) => {
+            if (dirtyKeys.length > 0 && !unsavedWarn) {
+              e.preventDefault()
+              setTab('policy')
+              setUnsavedWarn(true)
+            }
+          }}
+          onInteractOutside={(e) => {
+            if (dirtyKeys.length > 0 && !unsavedWarn) {
+              e.preventDefault()
+              setTab('policy')
+              setUnsavedWarn(true)
+            }
+          }}
+        >
           {rec ? (
             <>
               <div className="rx-sheet-head">
@@ -481,11 +515,13 @@ export function RoomDetailDrawer({
                       </div>
                     </div>
 
-                    <div className={`rx-policy-bar${dirtyKeys.length ? ' is-dirty' : ''}`}>
+                    <div className={`rx-policy-bar${dirtyKeys.length ? ' is-dirty' : ''}${unsavedWarn ? ' is-warn' : ''}`}>
                       <span>
-                        {dirtyKeys.length
-                          ? `已修改 ${dirtyKeys.length} 项单主播策略，保存后即时或重连生效`
-                          : '所有策略均与当前配置同步'}
+                        {unsavedWarn
+                          ? `还有 ${dirtyKeys.length} 项未保存策略，请先保存或点「还原」；再次按 ESC/关闭可放弃`
+                          : dirtyKeys.length
+                            ? `已修改 ${dirtyKeys.length} 项单主播策略，保存后即时或重连生效`
+                            : '所有策略均与当前配置同步'}
                       </span>
                       <div className="rx-policy-bar-acts">
                         <button

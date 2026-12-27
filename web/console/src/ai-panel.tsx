@@ -501,9 +501,9 @@ export function AIPanel({ state }: { state: AIPanelState }) {
           mcpServers: {
             uploader: {
               command: 'ucli',
-              args: ['mcp', '--server', origin],
+              args: ['-s', origin, 'mcp'],
               env: {
-                UCLI_AI_KEY: '<YOUR_AI_KEY>',
+                UPLOADER_AI_KEY: '<YOUR_AI_KEY>',
               },
             },
           },
@@ -516,7 +516,7 @@ export function AIPanel({ state }: { state: AIPanelState }) {
 
   const restSnippet = useMemo(
     () =>
-      `# 拉取 OpenAPI 3.1 描述\ncurl -H "Authorization: Bearer <YOUR_AI_KEY>" \\\n  ${origin}/api/v1/ai/openapi.json\n\n# 执行动作（示例：查询系统总览）\ncurl -X POST -H "Authorization: Bearer <YOUR_AI_KEY>" \\\n  -H "Content-Type: application/json" -d '{}' \\\n  ${origin}/api/v1/ai/actions/system_status`,
+      `# 拉取 OpenAPI 3.1 描述\ncurl -H "Authorization: Bearer <YOUR_AI_KEY>" \\\n  ${origin}/api/v1/ai/openapi.json\n\n# 执行动作（示例：查询系统总览）\ncurl -X POST -H "Authorization: Bearer <YOUR_AI_KEY>" \\\n  -H "Content-Type: application/json" -d '{}' \\\n  ${origin}/api/v1/ai/actions/system_get_status`,
     [origin],
   )
 
@@ -525,6 +525,20 @@ export function AIPanel({ state }: { state: AIPanelState }) {
 
   const latestUndo = undoSnapshots[0]
   const enabledKeyCount = keys.filter((k) => k.enabled).length
+
+  useEffect(() => {
+    if (!state.active) return
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        if (cfgDirty && !savingCfg) {
+          void saveConfig()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [state.active, cfgDirty, savingCfg, cfg, savedCfg])
 
   return (
     <div className="ai-wrap">
@@ -682,7 +696,7 @@ export function AIPanel({ state }: { state: AIPanelState }) {
                 className="pill xs"
                 onClick={() => void handleCopy('snippet', currentSnippet, '已复制接入配置')}
               >
-                {copiedId === 'snippet' ? <Check size={12} /> : <Copy size={12} />}
+                {copiedId === 'snippet' ? <Check size={12} className="rx-check-pop" /> : <Copy size={12} />}
                 {copiedId === 'snippet' ? '已复制' : '复制'}
               </button>
             </div>
@@ -787,7 +801,7 @@ export function AIPanel({ state }: { state: AIPanelState }) {
                         void handleCopy('secret', createdSecret.secret, '已复制 API 密钥')
                       }
                     >
-                      {copiedId === 'secret' ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedId === 'secret' ? <Check size={13} className="rx-check-pop" /> : <Copy size={13} />}
                       {copiedId === 'secret' ? '已复制' : '复制密钥'}
                     </button>
                   </div>

@@ -80,7 +80,8 @@ export function Traffic({data,upIcon:Up,downIcon:Down}:{data:TrafficData,upIcon:
           {chart.points.map((p,j)=>{
             if(!p.n)return null
             const x=(j+.5)*width/count
-            return <g key={j}>
+            const cls=i===null?undefined:(i===j?'is-focus':'is-dim')
+            return <g key={j} className={cls}>
               <path stroke="var(--blue)" d={'M'+x+' 63v-'+Math.max(.1,p.up/chart.max*56)}/>
               {p.known>0&&<path stroke="var(--mint)" d={'M'+x+' 73v'+Math.max(.1,p.rec/chart.max*56)}/>}
             </g>

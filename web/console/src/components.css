@@ -1402,35 +1402,166 @@ html[data-theme=dark] .rx-menu-trigger.is-toolbar {
   min-height: 68px;
   font: 12px/1.55 var(--font-mono);
 }
+.rx-select-content[data-state=closed],
+.rx-menu-content[data-state=closed] {
+  animation: rxPopOut .11s ease-in forwards;
+}
+.rx-dialog-content[data-state=closed],
+.rx-alert-content[data-state=closed] {
+  animation: rxCenterOut .12s ease-in forwards;
+}
+.rx-sheet-content[data-state=closed] {
+  animation: rxSheetOut .15s ease-in forwards;
+}
+.rx-cmdk-dialog[data-state=closed] {
+  animation: rxCmdkOut .11s ease-in forwards;
+}
+
+/* Radix Tooltip 轻提示（替换浏览器原生 title） */
+.rx-tooltip {
+  z-index: 260;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5.5px 10px;
+  border-radius: 8px;
+  background: #161f33;
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  box-shadow: 0 8px 22px -4px rgb(15 23 42 / .28);
+  user-select: none;
+  animation: rxPopIn .12s var(--ease);
+}
+html[data-theme=dark] .rx-tooltip {
+  background: #2b3545;
+  border: 1px solid var(--line-strong);
+  color: var(--t1);
+}
+.rx-tooltip[data-state=closed] {
+  animation: rxPopOut .1s ease-in forwards;
+}
+.rx-tip-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgb(255 255 255 / .14);
+  color: rgb(255 255 255 / .9);
+  font: 10.5px/1.3 var(--font-mono);
+}
+
+/* Tab 内容轻切换与复制图标微弹反馈 */
+.rx-sheet-pane[data-state=active],
+.ai-tab-body[data-state=active],
+.rx-bar-list[data-state=active] {
+  animation: rxTabIn .16s var(--ease);
+}
+.rx-check-pop {
+  animation: rxPopCheck .18s var(--ease);
+}
+.rx-policy-bar.is-warn {
+  border-color: color-mix(in srgb, var(--orange-bright) 52%, var(--line));
+  background: color-mix(in srgb, var(--orange-dim) 65%, var(--card));
+  color: var(--t1);
+  animation: uxShake .26s ease;
+}
+
+/* 封面大图预览增强层 */
 .img-preview {
   backdrop-filter: blur(10px);
-  background: rgb(9 13 22 / .82) !important;
+  background: rgb(9 13 22 / .84) !important;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  animation: rxFadeIn .16s ease-out;
+}
+.img-preview-bar {
+  position: fixed;
+  top: 16px;
+  left: 20px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  pointer-events: none;
+  z-index: 302;
+}
+.img-preview-title {
+  pointer-events: auto;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / .12);
+  border: 1px solid rgb(255 255 255 / .16);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  backdrop-filter: blur(10px);
+}
+.img-preview-acts {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.img-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / .18);
+  background: rgb(255 255 255 / .12);
+  color: #fff;
+  font: 500 12.5px/1 inherit;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+  transition: background-color .14s ease;
+}
+.img-preview-btn:hover {
+  background: rgb(255 255 255 / .22);
+}
+.img-preview-btn.is-icon {
+  width: 34px;
+  padding: 0;
+  justify-content: center;
 }
 .img-preview img {
   border-radius: 14px !important;
-  border: 1px solid rgb(255 255 255 / .12);
+  border: 1px solid rgb(255 255 255 / .14);
+  animation: rxImgIn .18s var(--ease);
 }
 
-/* 直播任务卡片克制阴影与细节对齐 */
-.studio-library .rec-card:is(:hover, :focus-within) {
-  border-color: var(--line-strong);
-  box-shadow: 0 8px 22px -6px rgb(15 23 42 / .10), 0 2px 6px -2px rgb(15 23 42 / .04);
+@keyframes rxPopOut {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(-3px) scale(.97); }
 }
-html[data-theme=dark] .studio-library .rec-card:is(:hover, :focus-within) {
-  box-shadow: 0 10px 26px -6px rgb(0 0 0 / .45);
+@keyframes rxCenterOut {
+  from { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  to { opacity: 0; transform: translate(-50%, -49%) scale(.97); }
 }
-
-@keyframes rxSheetIn {
-  from { opacity: .4; transform: translateX(24px); }
-  to { opacity: 1; transform: translateX(0); }
+@keyframes rxSheetOut {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0; transform: translateX(22px); }
 }
-
-@media (max-width: 580px) {
-  .rx-toggle-grid { grid-template-columns: minmax(0, 1fr); }
-  .rx-form-grid { grid-template-columns: minmax(0, 1fr); }
-  .rx-stat-strip { grid-template-columns: minmax(0, 1fr); }
-  .rx-stat-strip > div + div { border-left: 0; border-top: 1px solid var(--line); }
-  .rx-bar-row { grid-template-columns: 74px minmax(0, 1fr) 104px; gap: 8px; }
+@keyframes rxCmdkOut {
+  from { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  to { opacity: 0; transform: translate(-50%, -5px) scale(.98); }
+}
+@keyframes rxTabIn {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes rxPopCheck {
+  from { opacity: .4; transform: scale(.65); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes rxImgIn {
+  from { opacity: 0; transform: scale(.96); }
+  to { opacity: 1; transform: scale(1); }
 }
 
 /* Sonner Toast 融合主题（克制、清晰、绝不遮挡顶部导航栏） */
@@ -1477,8 +1608,21 @@ html[data-theme=dark] .studio-library .rec-card:is(:hover, :focus-within) {
   to { opacity: 1; transform: translate(-50%, 0) scale(1); }
 }
 
+@keyframes rxSheetIn {
+  from { opacity: .4; transform: translateX(24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@media (max-width: 580px) {
+  .rx-toggle-grid { grid-template-columns: minmax(0, 1fr); }
+  .rx-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .rx-stat-strip { grid-template-columns: minmax(0, 1fr); }
+  .rx-stat-strip > div + div { border-left: 0; border-top: 1px solid var(--line); }
+  .rx-bar-row { grid-template-columns: 74px minmax(0, 1fr) 104px; gap: 8px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .rx-overlay, .rx-select-content, .rx-menu-content, .rx-sheet-content, .xmenu-pop-portal, .rx-dialog-content, .rx-alert-content, .rx-cmdk-dialog, .xmod-card,
+  .rx-overlay, .rx-select-content, .rx-menu-content, .rx-sheet-content, .rx-tooltip, .xmenu-pop-portal, .rx-dialog-content, .rx-alert-content, .rx-cmdk-dialog, .xmod-card,
+  .rx-sheet-pane, .ai-tab-body, .rx-bar-list, .rx-check-pop, .img-preview, .img-preview img, .ps-visual, .ps-wave i, .login-card.is-shake,
   .mod-enter-active, .mod-leave-active, .mod-enter-active .xmod-card, .mod-leave-active .xmod-card,
   .drw-enter-active .xdrw-mask, .drw-leave-active .xdrw-mask, .drw-enter-active .xdrw, .drw-leave-active .xdrw {
     animation: none !important;

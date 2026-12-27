@@ -116,7 +116,7 @@ export function PipelineStage({ state }: { state: PipelineStageData }) {
         <span className="ps-stage-sub">{info.label}</span>
       </div>
 
-      <div className="ps-visual" aria-hidden="true">
+      <div className="ps-visual" key={step} aria-hidden="true">
         {step === 0 ? (
           <div className="ps-rec-viz">
             <div className={`ps-rec-ring${state.running ? ' is-pulse' : ''}`}>
@@ -150,7 +150,7 @@ export function PipelineStage({ state }: { state: PipelineStageData }) {
 
         {step === 2 ? (
           <div className="ps-hl-viz">
-            <div className="ps-wave">
+            <div className={`ps-wave${state.running ? ' is-live' : ''}`}>
               {HIGHLIGHT_BARS.map((h, i) => {
                 const hit = (i >= 4 && i <= 8) || (i >= 11 && i <= 13)
                 return (

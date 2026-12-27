@@ -39,6 +39,7 @@ const pkgList = [
   '@radix-ui/react-select',
   '@radix-ui/react-switch',
   '@radix-ui/react-tabs',
+  '@radix-ui/react-tooltip',
 ]
 for (const name of pkgList) {
   try {

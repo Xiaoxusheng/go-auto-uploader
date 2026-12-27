@@ -5051,8 +5051,8 @@
         }
     </style>
     <!-- console:assets -->
-    <link rel="stylesheet" href="/vendor/console/console-nH7CbtLB.css">
-    <script type="module" src="/vendor/console/console-BOx3s5sN.js"></script>
+    <link rel="stylesheet" href="/vendor/console/console-D0kEWBpe.css">
+    <script type="module" src="/vendor/console/console-lTELs4Jz.js"></script>
     <!-- console:end -->
 </head>
 
@@ -5334,24 +5334,26 @@
                         <div class="ux-brand" style="padding:24px;"><svg width="34" height="34" viewBox="0 0 40 40"><use href="#up-logo"/></svg>Uploader</div>
                     </x-console>
                 </section>
-                <form class="login-card" @submit.prevent="handleLogin">
+                <form class="login-card" :class="{'is-shake': loginShake}" @submit.prevent="handleLogin">
                     <h2>登录控制台</h2>
                     <div class="lsub">管理直播录制与自动上传</div>
                     <label class="f-lb" for="login-user">用户名</label>
                     <div class="inp-wrap fluid">
                         <svg class="ic"><use href="#i-user"/></svg>
                         <input id="login-user" class="inp" name="username" type="text" v-model="loginForm.username"
-                            placeholder="请输入用户名" autocomplete="username" required>
+                            placeholder="请输入用户名" autocomplete="username" @input="loginError=''" required>
                     </div>
                     <label class="f-lb" for="login-password">密码</label>
                     <div class="inp-wrap fluid">
                         <svg class="ic"><use href="#i-lock"/></svg>
                         <input id="login-password" class="inp" name="password" :type="passwordShown?'text':'password'"
                             v-model="loginForm.password" placeholder="请输入密码" autocomplete="current-password"
-                            @blur="capsLock=false" @keyup="capsLock=$event.getModifierState('CapsLock')" required>
+                            @input="loginError=''" @blur="capsLock=false" @keyup="capsLock=$event.getModifierState('CapsLock')" required>
                         <button type="button" class="ux-eye" :aria-pressed="passwordShown" @click="passwordShown=!passwordShown">{{passwordShown?'隐藏':'显示'}}</button>
                     </div>
                     <p class="ux-warning" role="status" v-if="capsLock">大写锁定已开启</p>
+                    <p class="ux-warning" role="status" v-if="loginPassHasEdgeSpace">密码首尾包含空白字符，请确认是否多复制了空格</p>
+                    <p class="ux-login-err" role="alert" v-if="loginError">{{ loginError }}</p>
                     <button type="submit" class="pill primary login-btn" :disabled="loginLoading">
                         <svg v-if="loginLoading" class="ic spin"><use href="#i-refresh"/></svg>
                         {{ loginLoading ? '认证中…' : '进入控制台' }}
@@ -5402,7 +5404,7 @@
                                             <button class="icobtn" title="刷新数据" aria-label="刷新数据"
                                                 style="width:34px;height:34px;border:1px solid var(--line-strong);border-radius:8px;"
                                                 @click="refreshOverview">
-                                                <svg class="ic">
+                                                <svg class="ic" :class="{spin: refreshSpinning}">
                                                     <use href="#i-refresh" />
                                                 </svg>
                                             </button>
@@ -5451,6 +5453,7 @@
                                     <div class="ux-clip-source" :title="flowHint">{{ flowHint }}</div>
                                     <div class="ux-pipeline">
                                         <button v-for="(s,i) in flowSteps" :key="s.title" :aria-pressed="film.step===i"
+                                            :class="{'is-passed': i <= film.step}"
                                             @click="selectedStep=i"><i></i>{{ s.title }}</button>
                                     </div>
                                     <div class="ux-work-stats">
@@ -5540,7 +5543,9 @@
                                 <div class="ux-inspector">
                                     <x-console v-if="flowOpen" kind="film" :state="expandedFilm"></x-console>
                                     <div class="ux-pipeline">
-                                        <button v-for="(s,i) in flowSteps" :key="s.title" :aria-pressed="film.step===i" @click="selectedStep=i"><i></i>{{s.title}}</button>
+                                        <button v-for="(s,i) in flowSteps" :key="s.title" :aria-pressed="film.step===i"
+                                            :class="{'is-passed': i <= film.step}"
+                                            @click="selectedStep=i"><i></i>{{s.title}}</button>
                                     </div>
                                     <div class="ux-step-note"><b>{{flowSteps[film.step].detail}}</b>
                                         <span>{{flowSteps[film.step].note}}</span></div>
@@ -6134,18 +6139,18 @@
                                                 </div>
 
                                                 <div class="rec-fts" @click.stop>
-                                                    <span class="tgl">录制
+                                                    <span class="tgl" @click="(!$event.target.closest('.xsw-host') && !record.flagsSwitching) && handleBuiltinFlags(!(record.record !== false), null, record)">录制
                                                         <x-switch class="sm" :model-value="record.record !== false"
                                                             :loading="record.flagsSwitching"
                                                             @change="(val) => handleBuiltinFlags(val, null, record)"></x-switch>
                                                     </span>
-                                                    <span class="tgl">截图<span v-if="record.shot_interval > 0"
+                                                    <span class="tgl" @click="(!$event.target.closest('.xsw-host') && !record.flagsSwitching) && handleBuiltinFlags(null, !(record.screenshot !== false), record)">截图<span v-if="record.shot_interval > 0"
                                                             class="shot-n">{{ record.shot_interval }}s</span>
                                                         <x-switch class="sm" :model-value="record.screenshot !== false"
                                                             :loading="record.flagsSwitching"
                                                             @change="(val) => handleBuiltinFlags(null, val, record)"></x-switch>
                                                     </span>
-                                                    <span class="tgl">监控
+                                                    <span class="tgl" @click="(!$event.target.closest('.xsw-host') && !record.switching) && handleSwitchBuiltin(!!record.is_paused, record)">监控
                                                         <x-switch class="sm" :model-value="!record.is_paused"
                                                             :loading="record.switching"
                                                             @change="(val) => handleSwitchBuiltin(val, record)"></x-switch>
@@ -8003,8 +8008,21 @@
                 @action="showBuiltinStatsModal = false"></x-console>
 
             <!-- ==================== 图片预览 ==================== -->
-            <div v-if="globalPreview.visible" class="img-preview" @click="globalPreview.visible = false">
-                <img :src="globalPreview.src" alt="直播画面预览">
+            <div v-if="globalPreview.visible" class="img-preview" role="dialog" aria-modal="true" aria-label="直播画面预览" @click.self="globalPreview.visible = false">
+                <div class="img-preview-bar">
+                    <span class="img-preview-title" v-if="globalPreview.title">{{ globalPreview.title }}</span>
+                    <span v-else></span>
+                    <div class="img-preview-acts">
+                        <button type="button" class="img-preview-btn" @click.stop="downloadBuiltinCover(globalPreview.src, globalPreview.title || globalPreview.roomId)">
+                            <svg class="ic" style="width:14px;height:14px;"><use href="#i-download"/></svg>
+                            下载原图
+                        </button>
+                        <button type="button" class="img-preview-btn is-icon" aria-label="关闭预览 (ESC)" @click.stop="globalPreview.visible = false">
+                            <svg class="ic" style="width:15px;height:15px;"><use href="#i-x"/></svg>
+                        </button>
+                    </div>
+                </div>
+                <img :src="globalPreview.src" :alt="globalPreview.title || '直播画面预览'" @click="globalPreview.visible = false">
             </div>
         </template>
     </div>
@@ -8305,6 +8323,7 @@
                     }
                 }
                 if (data.code !== 200) {
+                    const isLoginReq = String(res.config?.url || '').includes('/auth/login');
                     // 如果后端告知 Session 不合法/过期，清空重连
                     if (data.code === 401 && data.message === 'Session Invalid') {
                         _sessionId = null;
@@ -8312,22 +8331,12 @@
                         securityPromise = null;
                         window.location.reload();
                     }
-                    Message.error(data.message || '请求失败');
+                    if (!isLoginReq) Message.error(data.message || '请求失败');
                     return Promise.reject(new Error(data.message));
                 }
                 return data;
             },
             async err => {
-                if (err.response && err.response.status === 401) {
-                    if (err.response.data && err.response.data.message === 'Session Invalid') {
-                        _sessionId = null;
-                        _cryptoKey = null;
-                        securityPromise = null;
-                    } else {
-                        localStorage.removeItem('upload_system_token');
-                    }
-                    window.location.reload();
-                }
                 if (window._encryptionEnabled && err.response && err.response.data && err.response.data.encrypted) {
                     try {
                         const decryptedStr = await decryptPayload(err.response.data.encrypted);
@@ -8335,7 +8344,21 @@
                     } catch (e) {
                     }
                 }
-                Message.error(err.response?.data?.message || err.message || '网络错误');
+                const isLoginReq = String(err.config?.url || '').includes('/auth/login');
+                if (err.response && err.response.status === 401) {
+                    if (err.response.data && err.response.data.message === 'Session Invalid') {
+                        _sessionId = null;
+                        _cryptoKey = null;
+                        securityPromise = null;
+                        window.location.reload();
+                    } else if (!isLoginReq) {
+                        localStorage.removeItem('upload_system_token');
+                        window.location.reload();
+                    } else {
+                        return Promise.reject(err);
+                    }
+                }
+                if (!isLoginReq) Message.error(err.response?.data?.message || err.message || '网络错误');
                 return Promise.reject(err);
             }
         );
@@ -9105,7 +9128,12 @@
                     .filter(t => isBuiltinLiveStatusJS(t.status) && t.avatar)
                     .slice(0, 5)
                     .map(t => ({ key: t.platform + '_' + t.room_id, name: t.anchor_name, avatar: t.avatar })));
-                const refreshOverview = () => { fetchStatus(); fetchQueue(); fetchLiveTasks(); fetchHlqLive(); };
+                const refreshSpinning = ref(false);
+                const refreshOverview = () => {
+                    refreshSpinning.value = true;
+                    setTimeout(() => { refreshSpinning.value = false; }, 520);
+                    fetchStatus(); fetchQueue(); fetchLiveTasks(); fetchHlqLive();
+                };
                 const allFiltered = computed(() => cmdkResults.value.flatMap((g) => g.items));
                 watch(cmdkQuery, () => {
                     const first = allFiltered.value[0];
@@ -9288,13 +9316,14 @@
                     return filteredStreamers.value.slice(start, start + 12);
                 });
 
-                const globalPreview = reactive({ visible: false, src: '', roomId: '', platform: '' });
+                const globalPreview = reactive({ visible: false, src: '', roomId: '', platform: '', title: '' });
 
                 const openPreview = (record) => {
                     if (!record || !record.avatar) return;
                     globalPreview.src = record.avatar;
                     globalPreview.roomId = record.room_id;
                     globalPreview.platform = record.platform;
+                    globalPreview.title = record.anchor_name || record.room_id || '';
                     globalPreview.visible = true;
                 };
 
@@ -10419,8 +10448,17 @@
                         openCmdk();
                         return;
                     }
-                    // Escape 先关命令面板，再收起页面导航
+                    // Ctrl/⌘+S：在设置页快捷保存未提交修改
+                    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                        if (activeTab.value === 'settings') {
+                            e.preventDefault();
+                            if (configDirty.value && !configSaving.value && savedConfig.value) saveConfig();
+                            return;
+                        }
+                    }
+                    // Escape 依次关闭大图预览、命令面板、全部页面弹窗
                     if (e.key === 'Escape') {
+                        if (globalPreview.visible) { globalPreview.visible = false; return; }
                         if (cmdkOpen.value) { cmdkOpen.value = false; return; }
                         if (mobileNav.value) mobileNav.value = false;
                     }
@@ -10948,21 +10986,29 @@
                 /**
                  * 处理后台管理系统管理员身份验证核发接口的 POST 请求与持久化业务
                  */
+                const loginError = ref('');
+                const loginShake = ref(false);
+                const loginPassHasEdgeSpace = computed(() => /^\s|\s$/.test(String(loginForm.password || '')));
                 const handleLogin = async () => {
                     if (loginLoading.value) return;
-                    if (!loginForm.username || !loginForm.password) {
-                        Message.warning('请输入用户名与密码');
+                    const user = String(loginForm.username || '').trim();
+                    const pass = String(loginForm.password || '');
+                    if (!user || !pass) {
+                        loginError.value = '请输入用户名与密码';
                         return;
                     }
+                    loginForm.username = user;
+                    loginError.value = '';
                     loginLoading.value = true;
                     try {
                         const res = await api.post('/auth/login', {
-                            username: loginForm.username,
-                            password: loginForm.password
+                            username: user,
+                            password: pass
                         });
                         localStorage.setItem('upload_system_token', res.data.token);
                         isLoggedIn.value = true;
                         loginForm.password = '';
+                        loginError.value = '';
                         Message.success('网关认证成功');
                         initDashboard();
 
@@ -10973,6 +11019,15 @@
                             }
                         });
                     } catch (e) {
+                        const msg = e?.response?.data?.message || e?.message || '认证失败';
+                        loginError.value = msg === 'Invalid credentials'
+                            ? '用户名或密码不正确，请检查是否误填旧账号或多了空格'
+                            : msg;
+                        loginShake.value = false;
+                        nextTick(() => {
+                            loginShake.value = true;
+                            setTimeout(() => { loginShake.value = false; }, 320);
+                        });
                     } finally {
                         loginLoading.value = false;
                     }
@@ -12668,7 +12723,7 @@
                 };
 
                 return {
-                    aiPanelState, hasOverlayCmdk,
+                    aiPanelState, hasOverlayCmdk, refreshSpinning, loginError, loginShake, loginPassHasEdgeSpace,
                     overviewMenuState, onOverviewMenuAction,
                     roomCardMenuState, onRoomCardMenuAction,
                     roomDrawerState, onRoomDrawerAction,
