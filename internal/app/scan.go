@@ -33,7 +33,8 @@ func RunOnce(triggerReason string, currentDynamicInterval int) int {
 	currentDirs := ScanRoots()
 	enableUpload := cfg.EnableUpload
 
-	if !IsRunning() {
+	ctx := uploadContext()
+	if !IsRunning() || ctx.Err() != nil {
 		log.Println("[UPLOAD][PAUSED] 系统处于暂停状态，跳过本轮扫描")
 		return 0
 	}
@@ -79,7 +80,7 @@ func RunOnce(triggerReason string, currentDynamicInterval int) int {
 		skipExts = []string{".xml", ".ass"}
 	}
 	var scanErrCount int32
-	scanRes := scanner.Scan(context.Background(), scanner.Options{
+	scanRes := scanner.Scan(ctx, scanner.Options{
 		Dirs:           currentDirs,
 		SkipExtensions: skipExts,
 		IsQueued:       isQueuedFn,
@@ -136,6 +137,9 @@ func RunOnce(triggerReason string, currentDynamicInterval int) int {
 	}
 
 	for _, t := range collectedTasks {
+		if ctx.Err() != nil {
+			break
+		}
 		if TaskQueue.Enqueue(t.path) {
 			atomic.AddInt64(&QueueCount, 1)
 			atomic.AddInt32(&newlyAddedFiles, 1)

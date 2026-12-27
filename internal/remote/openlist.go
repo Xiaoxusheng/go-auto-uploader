@@ -17,12 +17,13 @@ import (
 
 // PutResult 是远端 PUT 的标准化响应。
 type PutResult struct {
-	Code    int
-	Message string
+	HTTPStatus int
+	Code       int
+	Message    string
 }
 
 // OK 表示 HTTP 层与业务码均成功。
-func (r PutResult) OK() bool { return r.Code == http.StatusOK }
+func (r PutResult) OK() bool { return r.HTTPStatus == http.StatusOK && r.Code == http.StatusOK }
 
 // Client 远端存储最小接口；后续可扩 S3/WebDAV 等实现。
 type Client interface {
@@ -65,10 +66,20 @@ func NewOpenListClient(baseURL, user, pass string, httpClient *http.Client) *Ope
 // SetCredentials 热更新地址与账号（配置变更后调用）。
 func (c *OpenListClient) SetCredentials(baseURL, user, pass string) {
 	c.mu.Lock()
-	c.baseURL = strings.TrimRight(baseURL, "/")
+	baseURL = strings.TrimRight(baseURL, "/")
+	if c.baseURL != baseURL || c.user != user || c.pass != pass {
+		c.token = ""
+	}
+	c.baseURL = baseURL
 	c.user = user
 	c.pass = pass
 	c.mu.Unlock()
+}
+
+// Bound 将一次文件处理绑定到同一服务和账号，避免热更新后拿新目标写旧凭据。
+func (c *OpenListClient) Bound() (client *OpenListClient, server, account string) {
+	base, user, _, token := c.snapshot()
+	return &OpenListClient{baseURL: base, user: user, token: token, httpCli: c.httpCli}, base, user
 }
 
 // Token 返回当前 Bearer Token。
@@ -105,16 +116,22 @@ func (c *OpenListClient) Login(ctx context.Context) error {
 	defer resp.Body.Close()
 
 	var r struct {
-		Code int
-		Data struct{ Token string }
+		Code int `json:"code"`
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+	if err := decodeResponse(resp.Body, &r); err != nil {
 		return fmt.Errorf("login decode: %w", err)
 	}
-	if r.Code != 200 {
-		return fmt.Errorf("login failed with code %d", r.Code)
+	if resp.StatusCode != http.StatusOK || r.Code != http.StatusOK || r.Data.Token == "" {
+		return fmt.Errorf("login failed with http %d code %d", resp.StatusCode, r.Code)
 	}
 	c.mu.Lock()
+	if base != c.baseURL || user != c.user || pass != c.pass {
+		c.mu.Unlock()
+		return fmt.Errorf("登录期间远端配置已更改")
+	}
 	c.token = r.Data.Token
 	c.mu.Unlock()
 	return nil
@@ -146,13 +163,26 @@ func (c *OpenListClient) Put(ctx context.Context, remotePath string, body io.Rea
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	}
-	if decodeErr := json.NewDecoder(resp.Body).Decode(&r); decodeErr != nil {
-		r.Code = resp.StatusCode
-		r.Message = "解析远端响应体失败或非标准化 JSON 格式"
-	} else if r.Code == 0 {
-		r.Code = resp.StatusCode
+	if resp.Request != nil && resp.Request.Method != http.MethodPut {
+		return nil, fmt.Errorf("远端上传被重定向，未确认写入")
 	}
-	return &PutResult{Code: r.Code, Message: r.Message}, nil
+	if err := decodeResponse(resp.Body, &r); err != nil || r.Code == 0 {
+		return nil, fmt.Errorf("远端上传未返回有效业务状态码 (HTTP %d)", resp.StatusCode)
+	}
+	return &PutResult{HTTPStatus: resp.StatusCode, Code: r.Code, Message: r.Message}, nil
+}
+
+// 只接受单个完整 JSON，拒绝截断、超长以及成功对象后拼接错误页面的响应。
+func decodeResponse(body io.Reader, target any) error {
+	const maxBytes = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(body, maxBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(b) > maxBytes {
+		return fmt.Errorf("远端响应过大")
+	}
+	return json.Unmarshal(b, target)
 }
 
 // PathCheckResult 表示对 OpenList 远端目录的一次探测结果。
@@ -162,6 +192,9 @@ type PathCheckResult struct {
 	Exists          bool
 	StorageNotFound bool
 	ObjectNotFound  bool
+	Size            int64
+	SHA256          string
+	IsDir           bool
 }
 
 // IsStorageNotFoundMessage 判断 OpenList 报错是否表示挂载存储不存在（典型如 /home 未挂载）。
@@ -213,17 +246,34 @@ func (c *OpenListClient) CheckPath(ctx context.Context, remotePath string) (*Pat
 	var r struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
+		Data    struct {
+			Size           int64             `json:"size"`
+			IsDir          bool              `json:"is_dir"`
+			HashInfo       map[string]string `json:"hash_info"`
+			LegacyHashInfo string            `json:"hashinfo"`
+		} `json:"data"`
 	}
-	if decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); decodeErr != nil {
-		r.Code = resp.StatusCode
-		r.Message = "解析远端响应失败"
-	} else if r.Code == 0 {
-		r.Code = resp.StatusCode
+	if err := decodeResponse(resp.Body, &r); err != nil || r.Code == 0 {
+		return nil, fmt.Errorf("远端路径未返回有效业务状态码 (HTTP %d)", resp.StatusCode)
+	}
+	if len(r.Data.HashInfo) == 0 && r.Data.LegacyHashInfo != "" {
+		var hashes map[string]string
+		if json.Unmarshal([]byte(r.Data.LegacyHashInfo), &hashes) == nil {
+			r.Data.HashInfo = hashes
+		}
+	}
+	var digest string
+	for algorithm, value := range r.Data.HashInfo {
+		if strings.EqualFold(strings.ReplaceAll(algorithm, "-", ""), "sha256") {
+			digest = value
+			break
+		}
 	}
 	res := &PathCheckResult{
-		Code:            r.Code,
-		Message:         r.Message,
-		Exists:          r.Code == http.StatusOK,
+		Code:    r.Code,
+		Message: r.Message,
+		Exists:  resp.StatusCode == http.StatusOK && r.Code == http.StatusOK,
+		Size:    r.Data.Size, IsDir: r.Data.IsDir, SHA256: digest,
 		StorageNotFound: IsStorageNotFoundMessage(r.Message),
 		ObjectNotFound:  IsObjectNotFoundMessage(r.Message),
 	}

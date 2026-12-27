@@ -15,7 +15,7 @@ var vendorFS embed.FS
 
 // VendorHandler 返回 /vendor/ 下的前端依赖静态资源处理器。
 //
-// 依赖全部随二进制发布（vue / arco / axios / echarts），不再走公网 CDN：
+// 依赖全部随二进制发布（Vue、Axios、ECharts 及控制台打包资源），不再走公网 CDN：
 // unpkg 未锁版本时每次加载都要先 302 跳到版本化地址，实测仅重定向就需
 // 15~20 秒，控制台首屏会长时间空白；自托管后局域网/离线环境也能秒开。
 func VendorHandler() http.Handler {

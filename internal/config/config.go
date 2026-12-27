@@ -4,10 +4,12 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -62,6 +64,62 @@ type Config struct {
 	// cmd/bpublish 读取**（sessdata / bili_jct / dedeuserid）；字段必须保留，
 	// 否则 config.json 里这段会在下次保存时被整包替换掉、凭据无处恢复。
 	Bilibili BilibiliSettings `json:"bilibili"`
+
+	// AI 面向外部 AI（MCP / OpenAPI REST / ucli ai）的全动作接口与密钥管理配置。
+	AI AISettings `json:"ai"`
+}
+
+// AIAPIKey 面向外部 AI 客户端签发的独立访问令牌（落盘仅存 SHA-256 哈希，不存明文）。
+type AIAPIKey struct {
+	ID                           string `json:"id"`
+	Name                         string `json:"name"`
+	KeyHash                      string `json:"key_hash"`
+	KeyPrefix                    string `json:"key_prefix"`
+	Scope                        string `json:"scope"` // "read" | "operate" | "admin"
+	RequireConfirmForDestructive bool   `json:"require_confirm_for_destructive"`
+	RateLimitPerMin              int    `json:"rate_limit_per_min"`
+	Enabled                      bool   `json:"enabled"`
+	CreatedAt                    string `json:"created_at"`
+	ExpiresAt                    string `json:"expires_at,omitempty"`
+	LastUsedAt                   string `json:"last_used_at,omitempty"`
+}
+
+// AISettings 外部 AI 接口总配置（统一持久化于 config.json）。
+type AISettings struct {
+	// MCPEnable / RESTEnable 用指针区分「未配置」（默认开启）与「显式关闭」。
+	// 未签发 API Key 前匿名访问仍一律 401，安全边界由令牌控制。
+	MCPEnable          *bool      `json:"mcp_enable,omitempty"`
+	RESTEnable         *bool      `json:"rest_enable,omitempty"`
+	EnableBPublish     bool       `json:"enable_bpublish,omitempty"`
+	ConfirmTTLSeconds  int        `json:"confirm_ttl_seconds,omitempty"`
+	AuditRetentionDays int        `json:"audit_retention_days,omitempty"`
+	APIKeys            []AIAPIKey `json:"api_keys,omitempty"`
+}
+
+// MCPEnabled 返回原生 MCP 端点是否启用（未显式关闭时默认启用）。
+func (a AISettings) MCPEnabled() bool { return a.MCPEnable == nil || *a.MCPEnable }
+
+// RESTEnabled 返回 AI OpenAPI REST 端点是否启用（未显式关闭时默认启用）。
+func (a AISettings) RESTEnabled() bool { return a.RESTEnable == nil || *a.RESTEnable }
+
+// ApplyDefaults 补足 AI 接口默认参数。
+func (a *AISettings) ApplyDefaults() {
+	if a.ConfirmTTLSeconds <= 0 {
+		a.ConfirmTTLSeconds = 180
+	}
+	if a.AuditRetentionDays <= 0 {
+		a.AuditRetentionDays = 30
+	}
+	for i := range a.APIKeys {
+		if a.APIKeys[i].RateLimitPerMin <= 0 {
+			a.APIKeys[i].RateLimitPerMin = 120
+		}
+		switch a.APIKeys[i].Scope {
+		case "read", "operate", "admin":
+		default:
+			a.APIKeys[i].Scope = "read"
+		}
+	}
 }
 
 // BuiltinSettings 内置录制引擎参数（字段名与原 builtin_config.json 完全兼容）。
@@ -124,14 +182,15 @@ type BuiltinSettings struct {
 	// Highlight* 高光切片：录制切片落盘后离线分析，自动裁出活跃片段。
 	// 判定用「画面运动量 + 音频能量」双因子，权重默认偏向运动量——
 	// 实测跳舞直播里音频与「跳舞」负相关（主播跳舞时停止说话）。
-	HighlightEnable    bool    `json:"highlight_enable"`        // 总开关，默认关闭
-	HighlightMotionW   float64 `json:"highlight_motion_weight"` // 画面运动量权重
-	HighlightAudioW    float64 `json:"highlight_audio_weight"`  // 音频能量权重
-	HighlightThreshold float64 `json:"highlight_threshold"`     // 综合分阈值（自适应 z 分，非绝对量）
-	HighlightMinDur    int     `json:"highlight_min_duration"`  // 最短高光（秒），短于此丢弃
-	HighlightMaxDur    int     `json:"highlight_max_duration"`  // 单个高光最长（秒）
-	HighlightPerClip   int     `json:"highlight_per_clip"`      // 每个切片最多产出几个高光
-	HighlightMergeGap  int     `json:"highlight_merge_gap"`     // 相邻候选段合并间隔（秒）
+	HighlightEnable      bool    `json:"highlight_enable"`        // 总开关，默认关闭
+	HighlightMotionW     float64 `json:"highlight_motion_weight"` // 画面运动量权重
+	HighlightAudioW      float64 `json:"highlight_audio_weight"`  // 音频能量权重
+	HighlightThreshold   float64 `json:"highlight_threshold"`     // 综合分阈值（自适应 z 分，非绝对量）
+	HighlightMinDur      int     `json:"highlight_min_duration"`  // 最短高光（秒），短于此丢弃
+	HighlightMaxDur      int     `json:"highlight_max_duration"`  // 单个高光最长（秒）
+	HighlightPerClip     int     `json:"highlight_per_clip"`      // 每个切片最多产出几个高光
+	HighlightMergeGap    int     `json:"highlight_merge_gap"`     // 相邻候选段合并间隔（秒），0 关闭合并
+	HighlightMergeGapSet bool    `json:"-"`                       // 区分未提供与显式 0
 	// HighlightSmoothWindow z 分归一化前的滑动平均窗口（秒），0/未配置时回落 5。
 	// 调大它会让运动量曲线更平滑，压掉「礼物特效/切场景」那种几秒的孤立尖峰；
 	// ⚠️ 但它同时会缩小 MAD、把 z 分整体放大，所以**必须与 HighlightThreshold 一起改**：
@@ -339,16 +398,19 @@ func Default(cli CLI) Config {
 
 // Load 读取 path；文件不存在返回 os.ErrNotExist。
 func Load(path string) (Config, error) {
-	var c Config
+	var c *Config
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return c, err
+		return Config{}, err
 	}
 	if err := json.Unmarshal(data, &c); err != nil {
-		return c, fmt.Errorf("parse %s: %w", path, err)
+		return Config{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if c == nil {
+		return Config{}, fmt.Errorf("parse %s: 配置必须是 JSON 对象", path)
 	}
 	c.applyDefaults()
-	return c, nil
+	return *c, nil
 }
 
 func (c *Config) applyDefaults() {
@@ -373,6 +435,24 @@ func (c *Config) applyDefaults() {
 	}
 	c.Builtin.ApplyDefaults()
 	c.Bilibili.ApplyDefaults()
+	c.AI.ApplyDefaults()
+}
+
+// UnmarshalJSON 保留合并间隔是否显式提供。旧配置缺少该字段时仍按 20 秒合并。
+func (b *BuiltinSettings) UnmarshalJSON(data []byte) error {
+	type plain BuiltinSettings
+	v := struct {
+		*plain
+		Gap *int `json:"highlight_merge_gap"`
+	}{plain: (*plain)(b)}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v.Gap != nil {
+		b.HighlightMergeGap = *v.Gap
+		b.HighlightMergeGapSet = true
+	}
+	return nil
 }
 
 // ApplyDefaults 补足内置引擎配置缺省值（兼容旧文件缺失字段）。
@@ -475,7 +555,8 @@ func (b *BuiltinSettings) ApplyDefaults() {
 	}
 	// 姿态门：未配置→保持 nil（关闭）；enable=false 也视为关闭。开启时逐项回落到定标值。
 	if b.HighlightPoseGate != nil {
-		g := b.HighlightPoseGate
+		// 校验的是待发布副本，不得改动旧快照中共享的指针。
+		g := *b.HighlightPoseGate
 		if !g.Enable {
 			b.HighlightPoseGate = nil
 		} else {
@@ -495,6 +576,7 @@ func (b *BuiltinSettings) ApplyDefaults() {
 			if g.HeadFrac < 0.3 || g.HeadFrac > 0.9 {
 				g.HeadFrac = 0.5
 			}
+			b.HighlightPoseGate = &g
 		}
 	}
 	// 迟滞默认关闭（0）。仅 (0,1) 合法；其它值一律回落 0，避免 Select 收到非法 ExitRatio。
@@ -507,7 +589,7 @@ func (b *BuiltinSettings) ApplyDefaults() {
 	if b.HighlightPerClip <= 0 {
 		b.HighlightPerClip = 3
 	}
-	if b.HighlightMergeGap <= 0 {
+	if b.HighlightMergeGap < 0 || (b.HighlightMergeGap == 0 && !b.HighlightMergeGapSet) {
 		// 鲁棒性关键参数：太小会在候选间隔处断链，把一整支舞切成互不相连的几段。
 		b.HighlightMergeGap = 20
 	}
@@ -636,15 +718,33 @@ func NewStore(path string) *Store {
 	return &Store{path: path}
 }
 
-// Get 返回配置副本（Dirs 切片复制，防外部改内部）。
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// clone 隔离嵌套引用，避免待保存的修改提前写入当前配置。
+func (c Config) clone() Config {
+	c.Dirs = slices.Clone(c.Dirs)
+	c.Builtin.SavePathFallbacks = slices.Clone(c.Builtin.SavePathFallbacks)
+	c.Builtin.HighlightPoseGate = clonePtr(c.Builtin.HighlightPoseGate)
+	c.Builtin.HighlightSourceRetentionDays = clonePtr(c.Builtin.HighlightSourceRetentionDays)
+	c.Builtin.HighlightClaimTTLMin = clonePtr(c.Builtin.HighlightClaimTTLMin)
+	c.Bilibili.CoverEnable = clonePtr(c.Bilibili.CoverEnable)
+	c.AI.MCPEnable = clonePtr(c.AI.MCPEnable)
+	c.AI.RESTEnable = clonePtr(c.AI.RESTEnable)
+	c.AI.APIKeys = slices.Clone(c.AI.APIKeys)
+	return c
+}
+
+// Get 返回配置副本。
 func (s *Store) Get() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := s.cfg
-	if s.cfg.Dirs != nil {
-		out.Dirs = append([]string(nil), s.cfg.Dirs...)
-	}
-	return out
+	return s.cfg.clone()
 }
 
 // Replace 整体替换配置（调用前应 Validate）。
@@ -663,29 +763,47 @@ func (s *Store) Update(fn func(*Config)) {
 	s.mu.Unlock()
 }
 
-// Save 原子写回磁盘。
+// UpdateAndSave 在同一锁内生成候选配置。落盘失败时不发布修改。
+func (s *Store) UpdateAndSave(fn func(*Config)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cfg.clone()
+	fn(&next)
+	next.applyDefaults()
+	if err := s.write(next); err != nil {
+		return err
+	}
+	s.cfg = next
+	return nil
+}
+
+// Save 与 UpdateAndSave 互斥，避免旧快照晚于新配置落盘。
 func (s *Store) Save() error {
-	c := s.Get()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.write(s.cfg)
+}
+
+func (s *Store) write(c Config) error {
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	return fsutil.AtomicWrite(s.path, data, 0644)
+	// 文件包含控制台口令、云端凭据与录制 Cookie。每次原子替换都需限制为仅属主可读写。
+	return fsutil.AtomicWrite(s.path, data, 0600)
 }
 
 // LoadFromDisk 加载文件；不存在则用 cli 生成默认并落盘。
 func (s *Store) LoadFromDisk(cli CLI) error {
 	c, err := Load(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s.UpdateAndSave(func(next *Config) { *next = Default(cli) })
+	}
 	if err != nil {
-		if !os.IsNotExist(err) {
-			// 解析失败也回落默认，避免起不来
-			c = Default(cli)
-		} else {
-			c = Default(cli)
-		}
+		return err
 	}
 	s.Replace(c)
-	return s.Save()
+	return nil
 }
 
 // MigrateLegacy 把历史散落配置文件合并进当前配置并落盘，返回被迁移的文件名。

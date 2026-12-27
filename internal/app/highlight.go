@@ -715,17 +715,32 @@ func highlightDisposeSource(src string) {
 	}
 }
 
-// highlightSourceUploaded 判断源文件是否已经成功上传过（秒传哈希库里有记录）。
-//
-// 这是删源的一道保险：高光的常规扫描会先于上传流程处理到新切片（切片封口后
-// 3 分钟就算「稳定」，而 pipeline 可能还在排队），此时删掉原片就永远没得上传了。
-// 哈希是上传成功那一刻写进库的，命中即代表网盘已有副本，本地可以不留。
+// 高光分析可能早于上传完成。和上传管线使用同一份目标及远端校验规则。
 func highlightSourceUploaded(src string) bool {
-	h := hashstore.FileHash(src)
-	if h == "" || HashDB == nil {
+	if !IsRunning() || !AppCfg().EnableUpload {
 		return false
 	}
-	return HashDB.Exists(h)
+	root := DetectRoot(src)
+	if root == "" {
+		return false
+	}
+	p := ensurePipeline()
+	_, target, ok := p.PreparePath(src, root)
+	info, err := os.Stat(src)
+	if !ok || err != nil {
+		return false
+	}
+	uCtx := uploadContext()
+	if uCtx.Err() != nil {
+		return false
+	}
+	ctx, cancel := context.WithCancel(uCtx)
+	defer cancel()
+	if AppCtx != nil {
+		detach := context.AfterFunc(AppCtx, cancel)
+		defer detach()
+	}
+	return p.Confirmed(ctx, target, hashstore.FileHashContext(ctx, src), info.Size()) && IsRunning()
 }
 
 // highlightShouldDeleteSource 是删源判定的纯函数形式，便于单测。

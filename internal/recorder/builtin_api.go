@@ -9,7 +9,29 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
+
+	"upload/internal/config"
 )
+
+var builtinSettingsMu sync.Mutex
+
+// 更新配置和 Cookie 共用一条提交流程，写盘失败时保留引擎原快照。
+func saveBuiltinSettings(change func(*BuiltinConfig)) error {
+	builtinSettingsMu.Lock()
+	defer builtinSettingsMu.Unlock()
+	if cfgStore == nil {
+		// 独立运行且没有注入配置仓库时沿用纯内存模式。
+		UpdateConfig(change)
+		return nil
+	}
+	if err := cfgStore.UpdateAndSave(func(c *config.Config) { change(&c.Builtin) }); err != nil {
+		return err
+	}
+	next := cfgStore.Get().Builtin
+	SetConfig(&next)
+	return nil
+}
 
 func apiRecorderConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
@@ -19,7 +41,10 @@ func apiRecorderConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		prev := Config()
+		if c.HighlightMergeGap < 0 {
+			hookJSONErr(w, r, http.StatusBadRequest, "高光合并间隔不能为负数")
+			return
+		}
 		// 海外代理地址校验：空表示清空（回退环境变量），非空必须为合法 http/https/socks5 URL
 		proxyVal := strings.TrimSpace(c.OverseasProxy)
 		if proxyVal != "" {
@@ -30,10 +55,11 @@ func apiRecorderConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		// 视频水印决定 ffmpeg 是否重编码，只在进程启动时生效
-		wmEnableChanged := prev.VideoWatermarkEnable != c.VideoWatermarkEnable
+		var wmEnableChanged bool
 
 		// 复制-修改-原子发布：避免与监控协程的并发读产生数据竞争
-		UpdateConfig(func(b *BuiltinConfig) {
+		err := saveBuiltinSettings(func(b *BuiltinConfig) {
+			wmEnableChanged = b.VideoWatermarkEnable != c.VideoWatermarkEnable
 			if c.Quality != "" {
 				b.Quality = c.Quality
 			}
@@ -75,8 +101,9 @@ func apiRecorderConfig(w http.ResponseWriter, r *http.Request) {
 			if c.HighlightPerClip > 0 {
 				b.HighlightPerClip = c.HighlightPerClip
 			}
-			if c.HighlightMergeGap > 0 {
+			if c.HighlightMergeGapSet {
 				b.HighlightMergeGap = c.HighlightMergeGap
+				b.HighlightMergeGapSet = true
 			}
 			if c.HighlightSmoothWindow > 0 {
 				b.HighlightSmoothWindow = c.HighlightSmoothWindow
@@ -134,8 +161,10 @@ func apiRecorderConfig(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 
-		if err := PersistConfig(); err != nil {
+		if err != nil {
 			log.Printf("[BUILTIN] ⚠️ 内置配置落盘失败: %v", err)
+			hookJSONErr(w, r, http.StatusInternalServerError, "保存内置引擎配置失败")
+			return
 		}
 
 		// 开关变化时取消正在录的会话，监控循环按新配置重开（无需 systemctl restart）。
@@ -164,24 +193,18 @@ func apiRecorderCookies(w http.ResponseWriter, r *http.Request) {
 
 		builtinCookieMutex.Lock()
 		var prevCk BuiltinCookieConfig
-		if builtinCookies == nil {
-			builtinCookies = &BuiltinCookieConfig{}
-		} else {
+		if builtinCookies != nil {
 			prevCk = *builtinCookies
 		}
-		builtinCookies.Douyin = c.Douyin
-		builtinCookies.Kuaishou = c.Kuaishou
-		builtinCookies.Soop = c.Soop
-		builtinCookies.Bilibili = c.Bilibili
-		builtinCookies.Twitch = c.Twitch
-		ck := *builtinCookies
-		builtinCookieMutex.Unlock()
-
-		UpdateConfig(func(b *BuiltinConfig) { b.Cookies = ck })
-		if err := PersistConfig(); err != nil {
+		if err := saveBuiltinSettings(func(b *BuiltinConfig) { b.Cookies = c }); err != nil {
+			builtinCookieMutex.Unlock()
 			log.Printf("[BUILTIN] ⚠️ Cookie 落盘失败: %v", err)
+			hookJSONErr(w, r, http.StatusInternalServerError, "保存内置引擎 Cookie 失败")
+			return
 		}
-		onCookiesUpdated(prevCk, ck)
+		builtinCookies = &c
+		builtinCookieMutex.Unlock()
+		onCookiesUpdated(prevCk, c)
 		hookJSONOK(w, r, nil)
 		return
 	}
@@ -552,6 +575,10 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 
 // apiRecorderControlAll 执行对当前用户记录中的全部任务群发起全局同步的批量管控状态更新
 func apiRecorderControlAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		hookJSONErr(w, r, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
 	var req struct {
 		Action string `json:"action"`
 	}
@@ -561,33 +588,16 @@ func apiRecorderControlAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	builtinAnchorLinesMutex.Lock()
-	content, err := os.ReadFile("builtin_urls.txt")
-	if err == nil {
-		lines := strings.Split(string(content), "\n")
-		var newLines []string
-		for _, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" {
-				continue
-			}
-			if req.Action == "pause_all" {
-				if !strings.HasPrefix(trimmed, "#") {
-					newLines = append(newLines, "#"+trimmed)
-				} else {
-					newLines = append(newLines, trimmed)
-				}
-			} else if req.Action == "resume_all" {
-				if strings.HasPrefix(trimmed, "#") {
-					newLines = append(newLines, strings.TrimSpace(strings.TrimPrefix(trimmed, "#")))
-				} else {
-					newLines = append(newLines, trimmed)
-				}
-			}
-		}
-		_ = writeBuiltinURLsFile([]byte(strings.Join(newLines, "\n") + "\n"))
+	if req.Action != "pause_all" && req.Action != "resume_all" {
+		hookJSONErr(w, r, http.StatusBadRequest, "无效全局操作，仅支持 pause_all 或 resume_all")
+		return
 	}
-	builtinAnchorLinesMutex.Unlock()
+	// 先落盘再改变内存状态，读写失败时不能中断正在录制的任务。
+	if err := saveAllPaused(req.Action == "pause_all"); err != nil {
+		log.Printf("[BUILTIN] 更新监控名单失败: %v", err)
+		hookJSONErr(w, r, http.StatusInternalServerError, "更新监控名单失败")
+		return
+	}
 
 	builtinStatusMap.Range(func(key, value interface{}) bool {
 		task := value.(*BuiltinTaskStatus)
@@ -623,4 +633,30 @@ func apiRecorderControlAll(w http.ResponseWriter, r *http.Request) {
 
 	triggerBuiltinBroadcast()
 	hookJSONOK(w, r, nil)
+}
+
+func saveAllPaused(paused bool) error {
+	builtinAnchorLinesMutex.Lock()
+	defer builtinAnchorLinesMutex.Unlock()
+	content, err := os.ReadFile("builtin_urls.txt")
+	if err != nil {
+		return err
+	}
+	raw := strings.TrimPrefix(string(content), "\ufeff")
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(raw, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "\ufeff"))
+		if trimmed == "" {
+			continue
+		}
+		if paused && !strings.HasPrefix(trimmed, "#") {
+			lines[i] = "#" + trimmed
+		} else if !paused && strings.HasPrefix(trimmed, "#") {
+			lines[i] = strings.TrimSpace(strings.TrimPrefix(trimmed, "#"))
+		} else {
+			lines[i] = trimmed
+		}
+	}
+	return writeBuiltinURLsFile([]byte(strings.Join(lines, "\n")))
 }

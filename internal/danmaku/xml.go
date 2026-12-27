@@ -1,13 +1,14 @@
 // Package danmaku 提供直播录制旁路轻量弹幕采集（抖音 / B站 / Twitch）、
 // 按录像分片自动对齐的标准 B 站 XML 弹幕落盘，以及供高光切片使用的秒级弹幕密度读取器。
 //
-// 本包仅依赖标准库与仓库已有的 gorilla/websocket，不引入任何新第三方依赖，
+// 本包复用仓库已有依赖，
 // 且与录制主链路解耦：采集异常或风控绝不影响 ffmpeg 录像写盘。
 package danmaku
 
 import (
 	"bufio"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -49,14 +50,15 @@ type SegmentWriter struct {
 	firstTSName  string
 	sessionStart time.Time
 
-	curTSName string
-	curPath   string
-	curStart  time.Time
-	curFile   *os.File
-	curBuf    *bufio.Writer
-	curCount  int
-	total     int
-	closed    bool
+	curTSName  string
+	nextTSName string
+	curStart   time.Time
+	curFile    *os.File
+	curBuf     *bufio.Writer
+	curCount   int
+	total      int
+	closed     bool
+	closeErr   error
 
 	autoASS   bool
 	probeSize func(tsPath string) (int, int)
@@ -125,23 +127,15 @@ func (w *SegmentWriter) Write(ev Event) error {
 		return nil
 	}
 
-	targetTS := w.detectCurrentSegmentLocked()
-	if targetTS == "" {
+	if err := w.refreshSegmentLocked(); err != nil {
+		return err
+	}
+	if w.curTSName == "" {
 		return nil
 	}
-	if targetTS != w.curTSName {
-		prevXML, prevTS, prevCount, err := w.rotateLocked(targetTS, now)
-		if err != nil {
+	if w.curFile == nil {
+		if err := w.openCurrentLocked(); err != nil {
 			return err
-		}
-		if prevCount > 0 && prevXML != "" && w.autoASS {
-			prober := w.probeSize
-			onASS := w.onASS
-			w.convWg.Add(1)
-			go func() {
-				defer w.convWg.Done()
-				convertClosedSegmentToASS(prevXML, prevTS, prober, onASS)
-			}()
 		}
 	}
 
@@ -163,7 +157,7 @@ func (w *SegmentWriter) Write(ev Event) error {
 	w.total++
 	// 每 10 条或礼物即时刷新，避免崩溃丢大量弹幕且不每条 syscall
 	if w.curCount%10 == 0 || kind == "gift" {
-		_ = w.curBuf.Flush()
+		return w.curBuf.Flush()
 	}
 	return nil
 }
@@ -178,21 +172,12 @@ func (w *SegmentWriter) Total() int {
 // Close 安全闭合当前正在写入的 .xml 文件并生成同名 .ass 字幕；0 条弹幕的空文件会自动清理。
 func (w *SegmentWriter) Close() error {
 	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		w.convWg.Wait()
-		return nil
+	if !w.closed {
+		w.closed = true
+		w.closeErr = w.closeCurrentLocked()
 	}
-	w.closed = true
-	prevXML, prevTS, prevCount, err := w.closeCurrentLocked()
-	autoASS := w.autoASS
-	prober := w.probeSize
-	onASS := w.onASS
+	err := w.closeErr
 	w.mu.Unlock()
-
-	if prevCount > 0 && prevXML != "" && autoASS {
-		convertClosedSegmentToASS(prevXML, prevTS, prober, onASS)
-	}
 	w.convWg.Wait()
 	return err
 }
@@ -212,7 +197,52 @@ func convertClosedSegmentToASS(xmlPath, tsPath string, prober func(string) (int,
 	}
 }
 
-func (w *SegmentWriter) detectCurrentSegmentLocked() string {
+// RefreshSegment 由录制协程定期调用。即使房间一直没有新消息，也要在
+// 切片时立即封口上一片 XML，记录新片的起点。没有弹幕的片不创建文件。
+func (w *SegmentWriter) RefreshSegment() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	return w.refreshSegmentLocked()
+}
+
+func (w *SegmentWriter) refreshSegmentLocked() error {
+	name, start := w.detectCurrentSegmentLocked()
+	if name == "" || name == w.curTSName {
+		return nil
+	}
+	err := w.closeCurrentLocked()
+	w.curTSName = name
+	// 内置 FFmpeg 用 %03d 顺序切片，平时只需探测下一个文件，避免每条弹幕遍历整个目录。
+	w.nextTSName = ""
+	if base, ok := strings.CutSuffix(w.firstTSName, "_000.ts"); ok {
+		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, base+"_"), ".ts")); err == nil {
+			w.nextTSName = fmt.Sprintf("%s_%03d.ts", base, n+1)
+		}
+	}
+	if name == w.firstTSName {
+		start = w.sessionStart
+	} else if created := segmentBirthTime(filepath.Join(w.dir, name)); !created.IsZero() && created.Before(start) && !created.Before(w.sessionStart) {
+		// 直播时分片可能已追加多次；能读到创建时间时优先取它。
+		start = created
+	}
+	// 在首次观察到分片时固定时间，不能随 TS 持续追加而重读起点。
+	w.curStart = start
+	return err
+}
+
+func (w *SegmentWriter) detectCurrentSegmentLocked() (string, time.Time) {
+	if w.nextTSName != "" {
+		next, err := os.Stat(filepath.Join(w.dir, w.nextTSName))
+		if err == nil && next.Mode().IsRegular() {
+			return w.nextTSName, next.ModTime()
+		}
+		if _, err := os.Stat(filepath.Join(w.dir, w.curTSName)); err == nil {
+			return w.curTSName, w.curStart
+		}
+	}
 	entries, err := os.ReadDir(w.dir)
 	if err == nil {
 		var latestName string
@@ -223,7 +253,7 @@ func (w *SegmentWriter) detectCurrentSegmentLocked() string {
 			}
 			// 走 os.Stat 避免 Windows DirEntry 缓存旧 mtime/size
 			st, serr := os.Stat(filepath.Join(w.dir, e.Name()))
-			if serr != nil {
+			if serr != nil || st.ModTime().Before(w.curStart) {
 				continue
 			}
 			if latestName == "" || st.ModTime().After(latestMod) || (st.ModTime().Equal(latestMod) && e.Name() > latestName) {
@@ -232,73 +262,73 @@ func (w *SegmentWriter) detectCurrentSegmentLocked() string {
 			}
 		}
 		if latestName != "" {
-			return latestName
+			return latestName, latestMod
 		}
 	}
 	if w.curTSName != "" {
-		return w.curTSName
+		return w.curTSName, w.curStart
 	}
-	return w.firstTSName
+	return w.firstTSName, w.sessionStart
 }
 
-func (w *SegmentWriter) rotateLocked(nextTS string, now time.Time) (string, string, int, error) {
-	prevXML, prevTS, prevCount, _ := w.closeCurrentLocked()
-	xmlPath := CompanionXMLPath(filepath.Join(w.dir, nextTS))
+func (w *SegmentWriter) openCurrentLocked() error {
+	xmlPath := CompanionXMLPath(filepath.Join(w.dir, w.curTSName))
 	if err := os.MkdirAll(filepath.Dir(xmlPath), os.ModePerm); err != nil {
-		return prevXML, prevTS, prevCount, err
+		return err
 	}
-	f, err := os.Create(xmlPath)
+	// 稀疏弹幕可能几分钟只写一次，不能让扫描器凭 mtime 把半份 XML 当成已结束。
+	f, err := os.OpenFile(xmlPath+".part", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
-		return prevXML, prevTS, prevCount, err
+		return err
 	}
 	bw := bufio.NewWriterSize(f, 16*1024)
 	if _, err := bw.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i>\n"); err != nil {
 		_ = f.Close()
-		_ = os.Remove(xmlPath)
-		return prevXML, prevTS, prevCount, err
+		_ = os.Remove(f.Name())
+		return err
 	}
-	_ = bw.Flush()
-
-	segStart := now
-	if w.curTSName == "" {
-		// 首个分片起点与录制启动时刻对齐
-		segStart = w.sessionStart
-	}
-	w.curTSName = nextTS
-	w.curPath = xmlPath
-	w.curStart = segStart
 	w.curFile = f
 	w.curBuf = bw
 	w.curCount = 0
-	return prevXML, prevTS, prevCount, nil
+	return nil
 }
 
-func (w *SegmentWriter) closeCurrentLocked() (string, string, int, error) {
+func (w *SegmentWriter) closeCurrentLocked() error {
 	if w.curFile == nil {
-		return "", "", 0, nil
+		return nil
 	}
-	path := w.curPath
-	tsPath := ""
-	if w.curTSName != "" {
-		tsPath = filepath.Join(w.dir, w.curTSName)
-	}
+	f, buf := w.curFile, w.curBuf
 	count := w.curCount
-	if w.curBuf != nil {
-		if count > 0 {
-			_, _ = w.curBuf.WriteString("</i>\n")
-		}
-		_ = w.curBuf.Flush()
-	}
-	err := w.curFile.Close()
 	w.curFile = nil
 	w.curBuf = nil
-	w.curPath = ""
 	w.curCount = 0
-	if count == 0 && path != "" {
-		_ = os.Remove(path)
-		return "", "", 0, err
+	if count == 0 {
+		return errors.Join(f.Close(), os.Remove(f.Name()))
 	}
-	return path, tsPath, count, err
+	_, err := buf.WriteString("</i>\n")
+	if err == nil {
+		err = buf.Flush()
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("弹幕文件收尾失败 %s: %w", f.Name(), err)
+	}
+	tsPath := filepath.Join(w.dir, w.curTSName)
+	xmlPath := CompanionXMLPath(tsPath)
+	if err := os.Rename(f.Name(), xmlPath); err != nil {
+		return fmt.Errorf("发布弹幕文件失败: %w", err)
+	}
+	if w.autoASS {
+		prober, onASS := w.probeSize, w.onASS
+		w.convWg.Add(1)
+		go func() {
+			defer w.convWg.Done()
+			convertClosedSegmentToASS(xmlPath, tsPath, prober, onASS)
+		}()
+	}
+	return nil
 }
 
 // ReadDensitySeries 从弹幕 XML 文件按秒聚合弹幕活跃度曲线，供高光切片作为第三因子使用。

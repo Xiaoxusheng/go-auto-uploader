@@ -129,10 +129,10 @@ func newUploadQueueCmd() *cobra.Command {
 func newUploadRetryFailCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "retry-fail",
-		Short: "将失败队列重新压入等待队列并触发扫描",
+		Short: "重新扫描可重试的文件，上传成功后清除对应失败记录",
 		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runQueueAction(cmd.Context(), "retry-fail", "失败任务已重新压入等待队列并触发扫描", "")
+			return runQueueAction(cmd.Context(), "retry-fail", "已触发重扫，符合条件的文件将重新入队", "")
 		},
 	}
 }
@@ -144,7 +144,7 @@ func newUploadClearFailCmd() *cobra.Command {
 		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runQueueAction(cmd.Context(), "clear-fail", "已清空失败任务队列",
-				"确认清空失败任务队列？清空后无法再用 retry-fail 批量重试。")
+				"确认清空失败任务队列？本地文件仍会按扫描规则重试。")
 		},
 	}
 }

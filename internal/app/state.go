@@ -78,6 +78,8 @@ var (
 
 	Running   bool
 	RunningMu sync.RWMutex
+	// 每轮运行共享取消信号。恢复时创建新上下文，旧传输即使迟到也保持取消。
+	uploadCtx, cancelUploads = context.WithCancel(context.Background())
 
 	StartTime time.Time
 
@@ -129,8 +131,19 @@ func IsRunning() bool {
 // SetRunning 设置运行开关。
 func SetRunning(v bool) {
 	RunningMu.Lock()
+	defer RunningMu.Unlock()
 	Running = v
-	RunningMu.Unlock()
+	if !v {
+		cancelUploads()
+	} else if uploadCtx.Err() != nil {
+		uploadCtx, cancelUploads = context.WithCancel(context.Background())
+	}
+}
+
+func uploadContext() context.Context {
+	RunningMu.RLock()
+	defer RunningMu.RUnlock()
+	return uploadCtx
 }
 
 // SetStartTime 记录启动时刻。

@@ -90,7 +90,7 @@
 | `highlight_motion_weight` / `highlight_audio_weight` | `0.8` / `0.2` | 画面运动量 / 音频能量权重 |
 | `highlight_threshold` | `1.2` | 判定阈值（越高越严格） |
 | `highlight_min_duration` / `highlight_max_duration` | `8` / `180` | 单段最短 / 最长秒数 |
-| `highlight_per_clip` / `highlight_merge_gap` | `3` / `12` | 单片最多产出段数 / 相邻段合并间隔 |
+| `highlight_per_clip` / `highlight_merge_gap` | `3` / `20` | 单片最多产出段数 / 相邻段合并间隔（秒），设为 `0` 关闭合并 |
 | `highlight_only_upload` | `false` | 只传高光：原片不上传，分析完即删 |
 | `highlight_source_retention_days` | `7` | 源片最长保留天数（0 = 关闭兜底清理） |
 | `highlight_analyze_workers` | `1` | 高光分析并行路数（1–4） |
@@ -121,7 +121,7 @@ Web「配置 → 保存」会：校验 → 整表替换 → 原子写盘 → 触
 
 | 文件 | 用途 |
 |------|------|
-| `uploaded_hash.db` | 秒传哈希（每行一个） |
+| `uploaded_hash.db` | 上传记录（每行一条），新版按服务地址、账号、目标路径和内容指纹区分。仅有旧版哈希时不会跳过上传 |
 | `upload_success.json` | 成功记录 |
 | `dir_status.json` | 目录统计 |
 | `builtin_config.json` | 内置录制参数 |

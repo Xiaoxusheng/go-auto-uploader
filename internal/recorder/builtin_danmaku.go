@@ -51,17 +51,45 @@ func startDanmakuSidecar(ctx context.Context, wg *sync.WaitGroup, platformName, 
 		}
 	})
 
+	var writeWarning sync.Once
 	onEvent := func(ev danmaku.Event) {
 		if err := writer.Write(ev); err == nil {
 			addDanmakuCount(key, 1)
+		} else {
+			writeWarning.Do(func() {
+				log.Printf("[DANMAKU] %s 弹幕写入失败: %v", anchorName, err)
+			})
 		}
 	}
 
+	// 切片时独立记录新 TS 的首次落盘时间，不能等下一条弹幕才去读已被反复更新的 mtime。
+	done := make(chan struct{})
+	if strings.HasSuffix(firstTSName, "_000.ts") {
+		wg.Go(func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-done:
+					return
+				case <-ticker.C:
+					if err := writer.RefreshSegment(); err != nil {
+						log.Printf("[DANMAKU] %s 弹幕切片失败: %v", anchorName, err)
+					}
+				}
+			}
+		})
+	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer func() {
-			_ = writer.Close()
+			close(done)
+			if err := writer.Close(); err != nil {
+				log.Printf("[DANMAKU] %s 弹幕收尾失败: %v", anchorName, err)
+			}
 			if total := writer.Total(); total > 0 {
 				log.Printf("   💬 [弹幕收尾] %s | %s 本段共记录 %d 条弹幕", platformName, anchorName, total)
 			}

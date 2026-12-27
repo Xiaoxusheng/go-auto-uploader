@@ -19,6 +19,7 @@ import (
 	"upload/internal/app"
 	"upload/internal/auth"
 	"upload/internal/config"
+	"upload/internal/fsutil"
 	"upload/internal/logx"
 	"upload/internal/remote"
 	"upload/internal/storage"
@@ -159,7 +160,12 @@ func (s *Server) handleLiveTasks(w http.ResponseWriter, r *http.Request) {
 	app.LiveTasks.Range(func(_, value interface{}) bool {
 		task := value.(*app.Task)
 		task.Mu.RLock()
-		if task.CreatedAt.After(cutoff) {
+		// 始终返回进行中的任务；已完成任务按结束时间过滤（无结束时间时回落创建时间）。
+		finishedAt := task.EndTime
+		if finishedAt.IsZero() {
+			finishedAt = task.CreatedAt
+		}
+		if task.Status == "uploading" || task.Status == "waiting" || finishedAt.After(cutoff) {
 			duration := 0
 			if !task.EndTime.IsZero() {
 				duration = int(task.EndTime.Sub(task.CreatedAt).Seconds())
@@ -227,7 +233,7 @@ func (s *Server) handleControlPause(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleControlStop(w http.ResponseWriter, r *http.Request) {
 	app.SetRunning(false)
 	log.Println("[CONTROL] 🛑 用户下发指令：停止系统运行")
-	app.SendWeChatNotify("系统停止上传通知", "管理员已通过控制台下发指令，系统目前已完全停止一切上传活动。")
+	app.SendWeChatNotify("系统停止上传通知", "管理员已停止扫描，并通知正在上传的任务取消传输。")
 	s.sendJSONSuccess(w, r, nil)
 }
 
@@ -255,11 +261,17 @@ func (s *Server) handleControlClearFailQueue(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleControlRetryFailQueue(w http.ResponseWriter, r *http.Request) {
-	n := atomic.LoadInt64(&app.QueueFailCount)
-	atomic.AddInt64(&app.QueueCount, n)
-	app.QueueFail = sync.Map{}
-	atomic.StoreInt64(&app.QueueFailCount, 0)
-	log.Println("[CONTROL] 🔄 用户下发指令：失败任务已全部压入等待队列准备重试")
+	// 重试仍由扫描器负责筛选与去重。实际入队才增加等待数，失败记录在上传成功后清理。
+	if !app.IsRunning() {
+		app.TriggerScan("rescan")
+		s.sendJSONError(w, r, http.StatusConflict, "系统已暂停，请先启动扫描后重试")
+		return
+	}
+	if !app.AppCfg().EnableUpload {
+		s.sendJSONError(w, r, http.StatusConflict, "请先开启自动上传后重试")
+		return
+	}
+	log.Println("[CONTROL] 🔄 用户下发指令：重新扫描可重试的文件")
 	app.TriggerScan("rescan")
 	s.sendJSONSuccess(w, r, nil)
 }
@@ -302,27 +314,40 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.DashboardPass = ""
 		s.sendJSONSuccess(w, r, cfg)
 	case http.MethodPut:
-		var newConfig config.Config
-		if err := s.parseEncryptedRequest(r, &newConfig); err != nil {
+		var input *struct {
+			config.Config
+			Builtin *config.BuiltinSettings `json:"builtin"`
+		}
+		if err := s.parseEncryptedRequest(r, &input); err != nil || input == nil {
 			s.sendJSONError(w, r, http.StatusBadRequest, "非法配置实体或解密异常")
 			return
 		}
-		prev := app.AppCfg()
-		newConfig.DashboardUser = prev.DashboardUser
-		newConfig.DashboardPass = prev.DashboardPass
-		// 姿态门配置不在设置表单里：UI 整包提交时 incoming 恒为 nil，
-		// 不回填会把已启用的门静默清掉（同 GOLIVE_READINESS 里 exit_ratio 的教训）
-		if newConfig.Builtin.HighlightPoseGate == nil {
-			newConfig.Builtin.HighlightPoseGate = prev.Builtin.HighlightPoseGate
+		var prev config.Config
+		err := app.CfgStore.UpdateAndSave(func(next *config.Config) {
+			prev = *next
+			*next = input.Config
+			next.DashboardUser = prev.DashboardUser
+			next.DashboardPass = prev.DashboardPass
+			// 控制台在独立面板保存内置设置。保留未提交的区块，兼容 CLI 的整包提交。
+			if input.Builtin == nil {
+				next.Builtin = prev.Builtin
+			} else {
+				next.Builtin = *input.Builtin
+				if next.Builtin.HighlightPoseGate == nil {
+					next.Builtin.HighlightPoseGate = prev.Builtin.HighlightPoseGate
+				}
+			}
+			// 控制台已移除投稿表单，仍须保留 cmd/bpublish 使用的投稿配置。
+			next.Bilibili = prev.Bilibili
+			// AI 密钥与接口总闸走独立 /api/v1/ai/* 管理，普通配置保存严禁覆盖。
+			next.AI = prev.AI
+		})
+		if err != nil {
+			log.Printf("[CONTROL][ERR] 保存配置失败: %v", err)
+			s.sendJSONError(w, r, http.StatusInternalServerError, "保存配置失败，原配置未变更")
+			return
 		}
-		// 投稿功能已从控制台移除，但 config.json 的 bilibili 段仍是手动 CLI
-		// （cmd/bpublish）的凭据来源（sessdata / bili_jct / dedeuserid）。
-		// 这里是整包替换，表单不再回传该段 —— 不回填就等于用户点一次保存
-		// 把那份凭据洗掉，且无处恢复。
-		newConfig.Bilibili = prev.Bilibili
-		app.CfgStore.Replace(newConfig)
 		saved := app.AppCfg()
-		app.SaveConfigToFile()
 		if app.RemoteCli != nil && (prev.RemoteServer != saved.RemoteServer || prev.RemoteUser != saved.RemoteUser || prev.RemotePass != saved.RemotePass) {
 			app.RemoteCli.SetCredentials(saved.RemoteServer, saved.RemoteUser, saved.RemotePass)
 		}
@@ -565,6 +590,27 @@ func getStreamersData() []Streamer {
 	return streamers
 }
 
+// 外部引擎的批量追加和整表替换共用一把锁，防止并发追加丢失。
+var streamersWriteMu sync.Mutex
+
+func writeStreamers(path string, data []byte, appendOnly bool) error {
+	streamersWriteMu.Lock()
+	defer streamersWriteMu.Unlock()
+
+	if appendOnly {
+		old, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		// 保留原始行（包括暂停标记、BOM 和外部引擎自定义内容）。
+		if len(old) > 0 && old[len(old)-1] != '\n' {
+			old = append(old, '\n')
+		}
+		data = append(old, data...)
+	}
+	return fsutil.AtomicWrite(path, data, 0644)
+}
+
 func (s *Server) handleStreamers(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		s.sendJSONSuccess(w, r, getStreamersData())
@@ -577,23 +623,33 @@ func (s *Server) handleStreamers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var sb strings.Builder
+		validCount := 0
 		for _, st := range req {
+			cleanURL := strings.TrimSpace(strings.NewReplacer("\ufeff", "", "\r", "", "\n", "").Replace(st.URL))
+			if cleanURL == "" {
+				continue
+			}
+			validCount++
 			if !st.Active {
 				sb.WriteString("#")
 			}
-			sb.WriteString(strings.ReplaceAll(st.URL, "\ufeff", ""))
-			cleanName := strings.ReplaceAll(st.Name, "\ufeff", "")
+			sb.WriteString(cleanURL)
+			cleanName := strings.TrimSpace(strings.NewReplacer("\ufeff", "", "\r", "", "\n", "").Replace(st.Name))
 			if cleanName != "" && cleanName != "未命名" && cleanName != "⏳ 等待自动获取..." && !strings.Contains(cleanName, "等待引擎抓取") {
 				sb.WriteString(",主播: " + cleanName)
 			}
 			sb.WriteString("\n")
 		}
-		if err := os.WriteFile(app.AppCfg().LiveConfigPath, []byte(sb.String()), 0644); err != nil {
+		if r.Method == http.MethodPost && validCount == 0 {
+			s.sendJSONError(w, r, http.StatusBadRequest, "未提供有效的直播间链接")
+			return
+		}
+		if err := writeStreamers(app.AppCfg().LiveConfigPath, []byte(sb.String()), r.Method == http.MethodPost); err != nil {
 			log.Printf("[CONTROL][ERR] 无法写入录制配置文件: %v", err)
 			s.sendJSONError(w, r, http.StatusInternalServerError, "保存配置文件失败")
 			return
 		}
-		log.Printf("[CONTROL] 🎥 用户更新了直播监控名单，共 %d 条记录已写入物理文件", len(req))
+		log.Printf("[CONTROL] 🎥 用户更新了直播监控名单，%s 写入 %d 条记录", r.Method, validCount)
 		app.BroadcastWS("streamersData", getStreamersData())
 		s.sendJSONSuccess(w, r, nil)
 		return

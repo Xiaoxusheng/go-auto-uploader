@@ -166,8 +166,11 @@ func AddHistory(local, remotePath string, size int64, status string, duration fl
 	})
 }
 
-// Upload 建立远端 PUT 上传，并维护任务状态与熔断。
-func Upload(local, remotePath string, size int64) bool {
+// upload 沿用任务的取消信号与目标快照，维护任务状态与熔断。
+func upload(parent context.Context, client *remote.OpenListClient, local, remotePath string, size int64) bool {
+	if parent.Err() != nil || !AppCfg().EnableUpload {
+		return false
+	}
 	f, err := os.Open(local)
 	if err != nil {
 		log.Printf("[UPLOAD][ERR] 无法打开文件 %s: %v", local, err)
@@ -205,14 +208,20 @@ func Upload(local, remotePath string, size int64) bool {
 		"startTime": startTime.UnixMilli(),
 	})
 
-	if RemoteCli == nil {
-		cfg := AppCfg()
-		RemoteCli = remote.NewOpenListClient(cfg.RemoteServer, cfg.RemoteUser, cfg.RemotePass, HTTPCli)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
+	ctx, cancel := context.WithTimeout(parent, 24*time.Hour)
 	defer cancel()
-	putRes, err := RemoteCli.Put(ctx, remotePath, pr, size)
+	putRes, err := client.Put(ctx, remotePath, pr, size)
+
+	if parent.Err() != nil {
+		if _, loaded := QueueUploading.LoadAndDelete(taskID); loaded {
+			atomic.AddInt64(&QueueUploadingCount, -1)
+		}
+		LiveTasks.Delete(taskID)
+		const reason = "上传已取消，保留本地文件"
+		AddHistory(local, remotePath, size, "failed", time.Since(startTime).Seconds(), reason)
+		BroadcastWS("taskDone", map[string]any{"id": taskID, "status": "fail", "error": reason})
+		return false
+	}
 
 	if err != nil {
 		log.Printf("[UPLOAD][HTTP][ERR] %s -> %v", filepath.Base(local), err)
@@ -243,13 +252,8 @@ func Upload(local, remotePath string, size int64) bool {
 		return false
 	}
 
-	if putRes.OK() || isRemoteNameConflict(putRes.Message) {
-		if !putRes.OK() {
-			// 远端已存在同名文件：本系统文件名为录制会话时间戳，同名即同内容
-			// （典型场景：上传中途服务重启，远端实际已落盘而本地指纹未记录）。
-			// 视为上传成功并记录指纹，避免反复重传与失败告警堆积。
-			log.Printf("[UPLOAD][REMOTE][SKIP] 远端已存在同名文件，视为上传成功: %s", filepath.Base(local))
-		}
+	conflict := isRemoteNameConflict(putRes.Message)
+	if putRes.OK() && !conflict {
 		if val, exists := LiveTasks.Load(taskID); exists {
 			task := val.(*Task)
 			task.Mu.Lock()
@@ -265,11 +269,7 @@ func Upload(local, remotePath string, size int64) bool {
 		QueueSuccess.Store(taskID, struct{}{})
 		atomic.AddInt64(&QueueSuccessCount, 1)
 
-		historyErr := ""
-		if !putRes.OK() {
-			historyErr = "远端已存在同名文件，跳过重复上传"
-		}
-		AddHistory(local, remotePath, size, "success", time.Since(startTime).Seconds(), historyErr)
+		AddHistory(local, remotePath, size, "success", time.Since(startTime).Seconds(), "")
 		BroadcastWS("taskDone", map[string]interface{}{
 			"id": taskID, "status": "success", "progress": 100, "size": size,
 		})
@@ -279,6 +279,11 @@ func Upload(local, remotePath string, size int64) bool {
 	}
 
 	hint := ""
+	if conflict {
+		hint = "（同名文件未核实内容，已保留本地文件，请核对或改名）"
+	} else if putRes.HTTPStatus != 200 {
+		hint = fmt.Sprintf("（HTTP %d）", putRes.HTTPStatus)
+	}
 	if remote.IsStorageNotFoundMessage(putRes.Message) {
 		base := AppCfg().RemoteBaseDir()
 		hint = fmt.Sprintf("（提示：OpenList 未找到远端挂载目录 %q，请在「系统设置 → 远端上传根目录」修改为 OpenList 实际存储挂载路径）", base)

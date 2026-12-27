@@ -86,10 +86,17 @@ func TestHandleFileInstantUploadDoesNotRecount(t *testing.T) {
 	}
 
 	hashDB := hashstore.New(filepath.Join(t.TempDir(), "hash.db"))
-	hashDB.Save(hashstore.FileHash(src))
-
 	store := newDirStatus(t, root)
-	p := &Pipeline{SafeBaseDir: "base", HashDB: hashDB, DirStatus: store}
+	digest := hashstore.FileHash(src)
+	p := &Pipeline{SafeBaseDir: "base", HashDB: hashDB, DirStatus: store, Server: "https://disk.invalid", Account: "user"}
+	_, target, ok := p.PreparePath(src, root)
+	if !ok {
+		t.Fatal("路径映射失败")
+	}
+	hashDB.Save(hashstore.UploadKey(p.Server, p.Account, target, digest))
+	p.VerifyRemote = func(_ context.Context, path, h string, size int64) bool {
+		return path == target && h == digest && size == payload
+	}
 	p.HandleFile(context.Background(), src, []string{root})
 
 	if _, err := os.Stat(src); !os.IsNotExist(err) {
@@ -106,6 +113,94 @@ func TestHandleFileInstantUploadDoesNotRecount(t *testing.T) {
 	}
 	if ds.PendingFiles != 0 {
 		t.Errorf("Pending 名额应被回收，实际 %d", ds.PendingFiles)
+	}
+}
+
+func TestReceiptRequiresSameDestinationAndRemoteConfirmation(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "recording.mp4")
+	if err := os.WriteFile(src, []byte("same recording"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := hashstore.FileHash(src)
+	db := hashstore.New(filepath.Join(t.TempDir(), "archive.db"))
+	db.Save(digest) // 旧库只记内容，无法区分存储目标。
+	p := &Pipeline{HashDB: db, Server: "serverA", Account: "alice", SafeBaseDir: "/driveA", VerifyRemote: func(context.Context, string, string, int64) bool { return true }}
+	_, path, _ := p.PreparePath(src, root)
+	for _, key := range []string{
+		hashstore.UploadKey("serverB", "alice", path, digest),
+		hashstore.UploadKey("serverA", "bob", path, digest),
+		hashstore.UploadKey("serverA", "alice", "/driveB/recording.mp4", digest),
+	} {
+		db.Save(key)
+	}
+	attempts := 0
+	p.OnUpload = func(context.Context, string, string, int64) bool { attempts++; return false }
+	p.HandleFile(context.Background(), src, []string{root})
+	if attempts != 1 {
+		t.Fatal("其他目标或旧指纹不允许秒传")
+	}
+	db.Save(hashstore.UploadKey("serverA", "alice", path, digest))
+	p.VerifyRemote = func(context.Context, string, string, int64) bool { return false }
+	p.HandleFile(context.Background(), src, []string{root})
+	if attempts != 2 {
+		t.Fatal("远端副本未确认时不能秒传")
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatal("未确认时须保留原件", err)
+	}
+}
+
+func TestPipelineKeepsSourceIfCancelledOrReplaced(t *testing.T) {
+	for _, mode := range []string{"cancel", "replace", "disable"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			src := filepath.Join(root, "clip.mp4")
+			if err := os.WriteFile(src, []byte("before"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			db := hashstore.New(filepath.Join(t.TempDir(), "db"))
+			enabled := true
+			p := Pipeline{HashDB: db, CanUpload: func() bool { return enabled }, OnUpload: func(context.Context, string, string, int64) bool {
+				switch mode {
+				case "cancel":
+					cancel()
+				case "disable":
+					enabled = false
+				case "replace":
+					if err := os.WriteFile(src, []byte("new bytes"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return true
+			}}
+			p.HandleFile(ctx, src, []string{root})
+			if _, err := os.Stat(src); err != nil || db.Len() != 0 {
+				t.Fatalf("不应删源或写指纹: %v, %d", err, db.Len())
+			}
+		})
+	}
+}
+
+func TestPipelineDoesNotUploadTSOnMP4Collision(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.ts", "a.mp4"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := Pipeline{ConvertMP4: func() bool { return true }, OnUpload: func(context.Context, string, string, int64) bool {
+		t.Fatal("撞名不能回退上传原 TS")
+		return false
+	}}
+	p.HandleFile(context.Background(), filepath.Join(root, "a.ts"), []string{root})
+	for _, name := range []string{"a.ts", "a.mp4"} {
+		got, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || string(got) != name {
+			t.Fatalf("%s 被修改或删除", name)
+		}
 	}
 }
 

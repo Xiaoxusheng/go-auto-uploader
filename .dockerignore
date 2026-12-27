@@ -12,6 +12,7 @@
 !internal/**
 !web
 !web/**
+web/console/node_modules
 !docker
 !docker/**
 

@@ -2,10 +2,72 @@ package uploader
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestWorkerPoolShrinkPreservesWork(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	q := NewQueue(10)
+	entered := make(chan string, 10)
+	gate := make(chan struct{})
+	p := NewWorkerPool(q, func(ctx context.Context, path string) {
+		entered <- path
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+	}, nil)
+	defer func() { cancel(); p.wg.Wait() }()
+	waitForTask := func() string {
+		t.Helper()
+		select {
+		case path := <-entered:
+			return path
+		case <-time.After(3 * time.Second):
+			t.Fatal("worker 未收到任务")
+			return ""
+		}
+	}
+	waitForSize := func(size int32) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for p.Workers() != size && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := p.Workers(); got != size {
+			t.Fatalf("workers = %d, want %d", got, size)
+		}
+	}
+	p.ensure(ctx, 4)
+	p.ensure(ctx, 1)
+	waitForSize(1)
+	p.ensure(ctx, 3)
+	for i := 0; i < 6; i++ {
+		q.Enqueue(strconv.Itoa(i))
+	}
+	seen := make(map[string]bool)
+	for range 3 {
+		seen[waitForTask()] = true
+	}
+	p.ensure(ctx, 1)
+	// 缩容不取消正在执行的 3 个任务，但未回落到新上限前不能开始第 4 个。
+	gate <- struct{}{}
+	gate <- struct{}{}
+	waitForSize(1)
+	if got := q.Pending(); got != 3 {
+		t.Fatalf("缩容期间提前领取了排队任务，pending = %d", got)
+	}
+	close(gate)
+	for range 3 {
+		seen[waitForTask()] = true
+	}
+	if len(seen) != 6 {
+		t.Fatalf("任务重复或丢失: %v", seen)
+	}
+}
 
 func TestQueueEnqueueDedup(t *testing.T) {
 	q := NewQueue(10)

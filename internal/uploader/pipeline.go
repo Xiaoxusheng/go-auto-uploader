@@ -3,6 +3,7 @@ package uploader
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -11,7 +12,6 @@ import (
 	"upload/internal/convert"
 	"upload/internal/hashstore"
 	"upload/internal/naming"
-	"upload/internal/remote"
 	"upload/internal/storage"
 )
 
@@ -24,13 +24,18 @@ type Pipeline struct {
 	ConvertMP4      func() bool
 	FFmpegPath      func() string
 	HashDB          *hashstore.Store
-	History         *storage.HistoryStore
-	Success         *storage.SuccessStore
-	DirStatus       *storage.DirStatusStore
-	MarkDirty       func()
-	OnUpload        func(ctx context.Context, local, remotePath string, size int64) bool
-	RecordSuccess   func(remotePath, name string, size int64)
-	Broadcast       func(typ string, payload any)
+	// 每次任务固定服务、账号和路径，命中本地凭据还需确认远端内容。
+	Server        string
+	Account       string
+	VerifyRemote  func(ctx context.Context, remotePath, digest string, size int64) bool
+	CanUpload     func() bool
+	History       *storage.HistoryStore
+	Success       *storage.SuccessStore
+	DirStatus     *storage.DirStatusStore
+	MarkDirty     func()
+	OnUpload      func(ctx context.Context, local, remotePath string, size int64) bool
+	RecordSuccess func(remotePath, name string, size int64)
+	Broadcast     func(typ string, payload any)
 
 	// BeforeRemove 在删除源文件前询问调用方是否放行。
 	//
@@ -88,9 +93,26 @@ func (p *Pipeline) PreparePath(local, root string) (name, remotePath string, ok 
 	return name, remotePath, true
 }
 
+func (p *Pipeline) allowed(ctx context.Context) bool {
+	return ctx.Err() == nil && (p.CanUpload == nil || p.CanUpload())
+}
+
+// Confirmed 旧版裸哈希、其他账号、其他上传目录和失效的远端副本均不放行删源。
+func (p *Pipeline) Confirmed(ctx context.Context, remotePath, digest string, size int64) bool {
+	return p.allowed(ctx) && p.HashDB != nil && p.VerifyRemote != nil &&
+		p.HashDB.Exists(hashstore.UploadKey(p.Server, p.Account, remotePath, digest)) &&
+		p.VerifyRemote(ctx, remotePath, digest, size) && p.allowed(ctx)
+}
+
+// 录制进程可能在上传期间恢复写入或替换文件，避免误删新的内容。
+func unchanged(path string, snapshot os.FileInfo) bool {
+	info, err := os.Stat(path)
+	return err == nil && os.SameFile(info, snapshot) && info.Size() == snapshot.Size() && info.ModTime().Equal(snapshot.ModTime())
+}
+
 // HandleFile 完整处理一个本地文件。
 func (p *Pipeline) HandleFile(ctx context.Context, path string, roots []string) {
-	if convert.IsArtifact(path) {
+	if !p.allowed(ctx) || convert.IsArtifact(path) {
 		return
 	}
 	info, err := os.Stat(path)
@@ -105,23 +127,25 @@ func (p *Pipeline) HandleFile(ctx context.Context, path string, roots []string) 
 	}
 
 	var originalTS string
+	originalInfo := info
 	if p.ConvertMP4 != nil && p.ConvertMP4() && convert.IsTS(path) {
 		ff := ""
 		if p.FFmpegPath != nil {
 			ff = p.FFmpegPath()
 		}
 		log.Printf("[CONVERT] 🎬 开始 TS→MP4 封装: %s (%.2f MB)", filepath.Base(path), float64(info.Size())/1024/1024)
-		if mp4Path, cerr := convert.TSToMP4(path, ff); cerr == nil {
+		if mp4Path, cerr := convert.TSToMP4Context(ctx, path, ff); cerr == nil {
 			originalTS = path
 			path = mp4Path
 			if ni, nerr := os.Stat(path); nerr == nil {
 				info = ni
 			} else {
-				log.Printf("[CONVERT] 转换后无法读取 MP4，回退原 TS: %v", nerr)
-				path = originalTS
-				originalTS = ""
-				_ = os.Remove(mp4Path)
+				log.Printf("[CONVERT] 转换后无法读取 MP4，保留原 TS: %v", nerr)
+				return
 			}
+		} else if errors.Is(cerr, convert.ErrMP4Exists) || !p.allowed(ctx) {
+			log.Printf("[CONVERT] 本轮停止转封装，保留原 TS: %v", cerr)
+			return
 		} else {
 			log.Printf("[CONVERT] ⚠️ 转换失败，将直接上传原 TS: %v", cerr)
 		}
@@ -137,8 +161,22 @@ func (p *Pipeline) HandleFile(ctx context.Context, path string, roots []string) 
 		return
 	}
 
-	hash := hashstore.FileHash(path)
-	if hash != "" && p.HashDB != nil && p.HashDB.Exists(hash) {
+	hash := hashstore.FileHashContext(ctx, path)
+	if hash == "" || !p.allowed(ctx) || !unchanged(path, info) {
+		return
+	}
+	removeSources := func() {
+		if !p.allowed(ctx) || !unchanged(path, info) {
+			return
+		}
+		if originalTS != "" && unchanged(originalTS, originalInfo) {
+			p.removeIfAllowed(originalTS)
+		}
+		if p.allowed(ctx) {
+			p.removeIfAllowed(path)
+		}
+	}
+	if p.Confirmed(ctx, remotePath, hash, info.Size()) {
 		log.Println("[SKIP][HASH] 秒传触发:", path)
 		if p.History != nil {
 			p.History.Add(storage.HistoryRecord{
@@ -155,21 +193,19 @@ func (p *Pipeline) HandleFile(ctx context.Context, path string, roots []string) 
 			p.Broadcast("taskDone", map[string]any{"status": "success", "size": info.Size()})
 		}
 		// MP4 与原 TS 都要先问高光：留一份就够，但谁在读就不能抽走。
-		p.removeIfAllowed(path)
-		p.removeIfAllowed(originalTS)
+		removeSources()
 		return
 	}
 
-	if p.OnUpload == nil || !p.OnUpload(ctx, path, remotePath, info.Size()) {
+	if p.OnUpload == nil || !p.allowed(ctx) || !p.OnUpload(ctx, path, remotePath, info.Size()) || !p.allowed(ctx) || !unchanged(path, info) {
 		return
 	}
 
 	if p.HashDB != nil {
-		p.HashDB.Save(hash)
+		p.HashDB.Save(hashstore.UploadKey(p.Server, p.Account, remotePath, hash))
 	}
 	// 同秒传分支：MP4 与原 TS 都先问过高光再删。
-	p.removeIfAllowed(path)
-	p.removeIfAllowed(originalTS)
+	removeSources()
 	if p.RecordSuccess != nil {
 		p.RecordSuccess(remotePath, name, info.Size())
 	}
@@ -213,6 +249,3 @@ func (p *Pipeline) completeInRoot(root string, countUpload bool, size int64) {
 
 // DetectRoot re-export
 func DetectRoot(path string, roots []string) string { return naming.DetectRoot(path, roots) }
-
-// unused remote import keep for type in signature docs
-var _ = remote.OpenListClient{}

@@ -153,6 +153,8 @@ type SystemStatus struct {
 	Running          bool        `json:"running"`
 	TokenValid       bool        `json:"tokenValid"`
 	Workers          int         `json:"workers"`
+	ActiveWorkers    int64       `json:"activeWorkers,omitempty"`
+	PoolWorkers      int32       `json:"poolWorkers,omitempty"`
 	Dirs             []DirStatus `json:"dirs"`
 	ScanningInterval int         `json:"scanningInterval"`
 	DynamicInterval  int         `json:"dynamicInterval"`

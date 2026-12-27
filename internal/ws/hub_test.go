@@ -62,9 +62,10 @@ func TestConcurrentDropAndUnregisterNoPanic(t *testing.T) {
 	go h.Run(stop)
 
 	for i := 0; i < 200; i++ {
-		c := &Client{}
+		// 上一轮的广播可能还在队列里。先填满缓冲再注册，避免测试准备时向已关闭的通道写入。
+		c := &Client{send: make(chan []byte, 1)}
+		c.send <- []byte(`{}`)
 		h.Register(c)
-		c.send <- []byte(`{}`) // 先塞满：下一次广播必然走踢除分支
 
 		var wg sync.WaitGroup
 		wg.Add(3)

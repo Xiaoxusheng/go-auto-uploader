@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -152,5 +153,91 @@ func TestBuiltinDefaults(t *testing.T) {
 	if b.Quality != "uhd" || b.CheckInterval != 30 || b.SavePath != "./downloads" ||
 		b.WatermarkFontSize != 38 || b.WatermarkPosition != "bottom-right" {
 		t.Fatalf("defaults=%+v", b)
+	}
+}
+
+func TestLoadFromDiskRejectsInvalidConfigWithoutReplacingIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	st := NewStore(path)
+	st.Replace(Config{Workers: 7})
+	for _, raw := range []string{`{"workers": 9,}`, `{"workers":"bad"}`, "null", ""} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.LoadFromDisk(CLI{}); err == nil {
+			t.Fatalf("无效配置应返回错误: %q", raw)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != raw || st.Get().Workers != 7 {
+			t.Fatalf("不应替换文件或内存: got=%q workers=%d err=%v", got, st.Get().Workers, err)
+		}
+	}
+}
+
+func TestUpdateAndSaveFailureLeavesSnapshotUntouched(t *testing.T) {
+	st := NewStore(t.TempDir()) // 不能用普通文件替换目录
+	st.Replace(Config{Workers: 3, Dirs: []string{"old"}, Builtin: BuiltinSettings{
+		HighlightPoseGate: &HighlightPoseGateConfig{Enable: true, FPS: 4},
+	}})
+	err := st.UpdateAndSave(func(c *Config) {
+		c.Workers = 8
+		c.Dirs[0] = "new"
+		c.Builtin.HighlightPoseGate.FPS = 2
+	})
+	got := st.Get()
+	if err == nil || got.Workers != 3 || got.Dirs[0] != "old" || got.Builtin.HighlightPoseGate.FPS != 4 {
+		t.Fatal("持久化失败泄漏了部分候选配置")
+	}
+}
+
+func TestHighlightMergeGapRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{`{}`, 20},
+		{`{"builtin":{}}`, 20},
+		{`{"builtin":{"highlight_merge_gap":0}}`, 0},
+		{`{"builtin":{"highlight_merge_gap":35}}`, 35},
+	} {
+		if err := os.WriteFile(path, []byte(tc.raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		st := NewStore(path)
+		if err := st.LoadFromDisk(CLI{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Save(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load(path)
+		if err != nil || got.Builtin.HighlightMergeGap != tc.want {
+			t.Fatalf("%s: merge gap=%d, want=%d err=%v", tc.raw, got.Builtin.HighlightMergeGap, tc.want, err)
+		}
+	}
+}
+
+func TestSavePrivateConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 文件权限由 ACL 控制")
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte("{}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	st := NewStore(path)
+	if err := st.LoadFromDisk(CLI{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0600 {
+		t.Fatalf("配置文件权限为 %o，期望 0600", got)
 	}
 }

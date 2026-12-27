@@ -362,6 +362,12 @@ func Middleware(store *SessionStore, next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// /api/v1/ai/* 与 /mcp 由 AI 专用鉴权层负责校验（支持独立 AI API Key uai_* 或管理员 Session Token，
+		// 匿名请求同样严格返回 401，防止泄露或绕过鉴权）。
+		if strings.HasPrefix(p, "/api/v1/ai/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		// 先看请求头/查询串里的令牌；没有才回落到白名单路径上的会话 Cookie
 		//（浏览器原生资源请求 <img>/window.open 不会带 Authorization 头）。
 		explicitToken := TokenFromRequest(r)

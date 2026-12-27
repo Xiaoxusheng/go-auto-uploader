@@ -278,6 +278,12 @@ func TestDraftValuesAndSet(t *testing.T) {
 	}
 
 	// Lookup / Set 校验只读与未知字段。
+	if err := Set(map[string]any{}, BuiltinSections, "highlight_merge_gap", "0"); err != nil {
+		t.Fatalf("合并间隔允许 0: %v", err)
+	}
+	if err := Set(map[string]any{}, BuiltinSections, "highlight_merge_gap", "-1"); err == nil {
+		t.Fatal("合并间隔不能为负数")
+	}
 	if f, ok := Lookup(BuiltinSections, "--segment-time"); !ok || f.Key != "segment_time" {
 		t.Errorf("Lookup(--segment-time) = %+v, %v", f, ok)
 	}

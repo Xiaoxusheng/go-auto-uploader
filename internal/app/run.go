@@ -125,7 +125,7 @@ func VerifyRemoteBasePath(ctx context.Context) {
 	SendAlert("warning", "OpenList 远端根目录不存在", msg)
 }
 
-// ensurePipeline 装配上传管线。
+// ensurePipeline 为每个任务绑定一次上传目标，避免多个 worker 首次调用时并发写入单例。
 func ensurePipeline() *uploader.Pipeline {
 	if Pipeline != nil {
 		return Pipeline
@@ -134,18 +134,38 @@ func ensurePipeline() *uploader.Pipeline {
 	if FFmpegPathHook != nil {
 		ff = FFmpegPathHook()
 	}
-	Pipeline = &uploader.Pipeline{
-		SafeBaseDir:     SafeBaseDir,
-		SafeBaseDirFunc: EffectiveSafeBaseDir,
-		ConvertMP4:      func() bool { return AppCfg().ConvertMP4 },
-		FFmpegPath:      func() string { return ff },
-		HashDB:          HashDB,
-		History:         HistoryStore,
-		Success:         SuccessStore,
-		DirStatus:       DirStatusStore,
-		MarkDirty:       MarkDirty,
+	cfg := AppCfg()
+	client := RemoteCli
+	if client == nil {
+		client = remote.NewOpenListClient(cfg.RemoteServer, cfg.RemoteUser, cfg.RemotePass, HTTPCli)
+	}
+	bound, server, account := client.Bound()
+	return &uploader.Pipeline{
+		Server: server, Account: account,
+		SafeBaseDir: cfg.SafeBaseDir(),
+		ConvertMP4:  func() bool { return cfg.ConvertMP4 },
+		CanUpload: func() bool {
+			now := AppCfg()
+			return now.EnableUpload && now.RemoteServer == cfg.RemoteServer && now.RemoteUser == cfg.RemoteUser &&
+				now.RemotePass == cfg.RemotePass && now.SafeBaseDir() == cfg.SafeBaseDir()
+		},
+		VerifyRemote: func(ctx context.Context, path, digest string, size int64) bool {
+			if digest == "" {
+				return false
+			}
+			checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			res, err := bound.CheckPath(checkCtx, path)
+			return err == nil && res.Exists && !res.IsDir && res.Size == size && res.SHA256 != "" && strings.EqualFold(res.SHA256, digest)
+		},
+		FFmpegPath: func() string { return ff },
+		HashDB:     HashDB,
+		History:    HistoryStore,
+		Success:    SuccessStore,
+		DirStatus:  DirStatusStore,
+		MarkDirty:  MarkDirty,
 		OnUpload: func(ctx context.Context, local, remotePath string, size int64) bool {
-			return Upload(local, remotePath, size)
+			return upload(ctx, bound, local, remotePath, size)
 		},
 		RecordSuccess: RecordSuccess,
 		Broadcast:     BroadcastWS,
@@ -153,16 +173,23 @@ func ensurePipeline() *uploader.Pipeline {
 		// 否则「上传成功即删」会让高光永远读不到文件（详见 highlightClaim）。
 		BeforeRemove: highlightClaim,
 	}
-	return Pipeline
 }
 
 // HandleFile 处理单个本地文件。
 func HandleFile(path string) {
+	handleFile(uploadContext(), path)
+}
+
+func handleFile(ctx context.Context, path string) {
+	// 入队和真正开始上传可能相隔很久，以出队时的开关为准。
+	if ctx.Err() != nil || !AppCfg().EnableUpload {
+		return
+	}
 	// 「只传高光」的主播：原片直接跳过，只放行其「高光」子目录下的产物。
 	if shouldSkipUpload(path) {
 		return
 	}
-	ensurePipeline().HandleFile(context.Background(), path, ScanRoots())
+	ensurePipeline().HandleFile(ctx, path, ScanRoots())
 }
 
 // RecordSuccess 记录上传成功。
@@ -211,7 +238,7 @@ func Run(opts Options) {
 		RecorderContainer:  cli.RecorderContainer,
 		RecorderConfigPath: cli.RecorderConfigPath,
 	}); err != nil {
-		log.Printf("[CONFIG][ERR] 加载配置失败: %v", err)
+		log.Fatalf("[CONFIG][ERR] 加载配置失败，保留原文件并停止启动: %v", err)
 	}
 
 	// 合并历史散落配置文件（builtin_config / builtin_cookies / bilibili_config）到 config.json
@@ -253,6 +280,10 @@ func Run(opts Options) {
 
 	SaveConfigToFile()
 	AddLog("info", "系统初始化完成，启动中...", "")
+
+	// 在 Web 和工作协程启动前发布客户端，后续只热更新内部凭据。
+	cfg := AppCfg()
+	RemoteCli = remote.NewOpenListClient(cfg.RemoteServer, cfg.RemoteUser, cfg.RemotePass, HTTPCli)
 
 	if opts.StartWeb != nil {
 		// 端口预检：StartWeb 跑在独立 goroutine 里，端口被占用时它会 log.Fatalf → os.Exit(1)。
@@ -317,31 +348,31 @@ func Run(opts Options) {
 	}
 
 	for {
-		if IsRunning() {
+		running := IsRunning()
+		delay := 5 * time.Second
+		if running {
 			targetTime := time.Now().Add(time.Duration(currentDynamicInterval) * time.Minute)
 			atomic.StoreInt64(&NextScanUnix, targetTime.UnixMilli())
-
-			select {
-			case <-time.After(time.Until(targetTime)):
-				_ = Login()
-				baseInterval = AppCfg().ScanInterval
-				activeCount := RunOnce("auto", currentDynamicInterval)
-				currentDynamicInterval = adjustInterval(baseInterval, activeCount, currentDynamicInterval)
-			case reason := <-TriggerScanCh:
-				_ = Login()
-				log.Printf("[SYSTEM] ⚡ 收到指令打断，执行扫描 (触发源: %s)", reason)
-				baseInterval = AppCfg().ScanInterval
-				activeCount := RunOnce(reason, currentDynamicInterval)
-				currentDynamicInterval = adjustInterval(baseInterval, activeCount, currentDynamicInterval)
-			}
+			delay = time.Until(targetTime)
 		} else {
 			atomic.StoreInt64(&NextScanUnix, 0)
-			select {
-			case <-time.After(5 * time.Second):
-			case <-TriggerScanCh:
-				log.Println("[SYSTEM] ⚡ 系统重新启动或热重载完成")
-			}
 		}
+		reason := "auto"
+		select {
+		case <-time.After(delay):
+		case reason = <-TriggerScanCh:
+		}
+		// 暂停期间不发起登录。恢复信号和重扫合并时，也要立即执行一轮扫描。
+		if !IsRunning() {
+			continue
+		}
+		if !running {
+			reason = "start"
+		}
+		_ = Login()
+		baseInterval = AppCfg().ScanInterval
+		activeCount := RunOnce(reason, currentDynamicInterval)
+		currentDynamicInterval = adjustInterval(baseInterval, activeCount, currentDynamicInterval)
 	}
 }
 
@@ -380,9 +411,16 @@ func manageWorkers() {
 	UploadPool = uploader.NewWorkerPool(TaskQueue, func(ctx context.Context, path string) {
 		atomic.AddInt64(&ActiveWorker, 1)
 		defer atomic.AddInt64(&ActiveWorker, -1)
-		HandleFile(path)
+		// 运行开关和 Worker 池停机都能取消任务。缩容不会取消在途传输。
+		taskCtx, cancel := context.WithCancel(uploadContext())
+		defer cancel()
+		detach := context.AfterFunc(ctx, cancel)
+		defer detach()
+		if ctx.Err() == nil {
+			handleFile(taskCtx, path)
+		}
 	}, func() bool {
-		return !IsRunning()
+		return !IsRunning() || !AppCfg().EnableUpload
 	})
 	UploadPool.Start(AppCtx, func() int { return AppCfg().Workers })
 

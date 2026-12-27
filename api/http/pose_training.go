@@ -651,14 +651,25 @@ func (s *Server) handlePoseTrainingApplyBest(w http.ResponseWriter, r *http.Requ
 		s.sendJSONError(w, r, http.StatusNotFound, "重定标结果不可读")
 		return
 	}
-	cfg := app.AppCfg()
-	g, ok := poseApplyGateThresholds(&cfg, res.Best.Vis, res.Best.Face, res.Best.Det)
+	if cur := app.AppCfg().Builtin.HighlightPoseGate; cur == nil || !cur.Enable {
+		s.sendJSONError(w, r, http.StatusConflict, "姿态门未启用，无参数可写")
+		return
+	}
+	var (
+		g  config.HighlightPoseGateConfig
+		ok bool
+	)
+	if err := app.CfgStore.UpdateAndSave(func(cfg *config.Config) {
+		g, ok = poseApplyGateThresholds(cfg, res.Best.Vis, res.Best.Face, res.Best.Det)
+	}); err != nil {
+		log.Printf("[CONTROL][ERR] 应用重定标最优配置落盘失败: %v", err)
+		s.sendJSONError(w, r, http.StatusInternalServerError, "保存配置失败，原配置未变更")
+		return
+	}
 	if !ok {
 		s.sendJSONError(w, r, http.StatusConflict, "姿态门未启用，无参数可写")
 		return
 	}
-	app.CfgStore.Replace(cfg)
-	app.SaveConfigToFile()
 	poseApplyMu.Lock()
 	st := poseLoadApplyState()
 	st.Streak = 0

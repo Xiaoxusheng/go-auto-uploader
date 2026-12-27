@@ -63,7 +63,7 @@ var BuiltinSections = []Section{
 			bf("highlight_min_duration", "最短高光", KindInt, "秒", "").noZero(),
 			bf("highlight_max_duration", "单个高光最长", KindInt, "秒", "").noZero(),
 			bf("highlight_per_clip", "每个切片最多产出", KindInt, "个", "").noZero(),
-			bf("highlight_merge_gap", "相邻候选段合并间隔", KindInt, "秒", "").noZero(),
+			bf("highlight_merge_gap", "相邻候选段合并间隔", KindInt, "秒", "默认 20，0 表示不合并").check(atLeast(0)),
 			bf("highlight_smooth_window", "平滑窗口", KindInt, "秒", "默认 5；调大它必须同时上调阈值").noZero(),
 			bf("highlight_exit_ratio", "迟滞退出比", KindFloat, "", "0 = 关闭，推荐 0.8").check(zeroOrBetween(0, 1)),
 			bf("highlight_min_ac1", "段级时序门槛", KindFloat, "", "0 = 关闭，推荐 0.15").check(zeroOrBetween(0, 1)),

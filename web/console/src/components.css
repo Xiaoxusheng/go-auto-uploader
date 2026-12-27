@@ -1,0 +1,1487 @@
+/* 按原有 CSS 变量映射语义色，切换主题时 Vue 和 React / Radix UI 同步更新。 */
+@theme inline {
+  --color-sheet: var(--card);
+  --color-soft: var(--panel-2);
+  --color-track: var(--panel-3);
+  --color-canvas: var(--bg);
+  --color-field: var(--ctl-bg);
+  --color-divider: var(--line);
+  --color-stroke: var(--line-strong);
+  --color-ink: var(--t1);
+  --color-secondary: var(--t2);
+  --color-muted: var(--t3);
+  --color-hint: var(--t4);
+  --color-accent: var(--blue);
+  --color-tint: var(--blue-dim);
+  --color-good: var(--green);
+  --color-error: var(--red);
+  --radius-control: var(--r-sm);
+  --radius-panel: var(--r-lg);
+}
+
+/* 统一全站 Vue 与 Radix UI 控件体系：同高、同圆角、同焦点环、同浮层层次。 */
+@layer components {
+  .pg-head, .toolbar, .card-head, .tbl-foot {
+    @apply tw:flex tw:flex-wrap tw:items-center tw:justify-between;
+  }
+  .pg-head { @apply tw:min-w-0 tw:gap-4 tw:mb-[18px]; }
+  .pg-tools { @apply tw:flex tw:flex-wrap tw:items-center tw:gap-2; }
+  .toolbar { @apply tw:gap-3 tw:mb-3.5; }
+  .card {
+    @apply tw:rounded-panel tw:border tw:border-divider tw:bg-sheet tw:p-5;
+    box-shadow: var(--shadow);
+  }
+  .card-head { @apply tw:gap-2.5 tw:mb-4; }
+  .card-sub { @apply tw:text-[12px] tw:leading-normal tw:text-muted tw:mt-0.5; }
+  @media (max-width: 600px) {
+    .card { @apply tw:p-4; }
+  }
+  .tbl-foot {
+    @apply tw:gap-3 tw:py-2.5 tw:px-5 tw:border-t tw:border-divider tw:text-[12px] tw:text-muted;
+  }
+  .tbl-foot .btns { @apply tw:flex tw:gap-2; }
+
+  /* 按钮与状态标签：统一 36 / 31 / 26px 三档高度与克制微阴影 */
+  .pill, .linkish, .clear-btn, .inp, .xsel-btn { font-family: inherit; }
+  .pill, .icobtn, .xsel-btn, .tag { @apply tw:inline-flex tw:items-center; }
+  .pill, .icobtn, .linkish, .clear-btn, .xsel-btn, .xmod-x, .xsw { @apply tw:cursor-pointer; }
+
+  .pill {
+    @apply tw:select-none tw:whitespace-nowrap tw:gap-[7px] tw:h-[36px] tw:px-3.5 tw:py-0
+      tw:rounded-control tw:border tw:border-stroke tw:bg-sheet tw:text-ink tw:text-[13px] tw:font-medium;
+    box-shadow: 0 1px 2px rgb(15 23 42 / .04);
+    transition: transform .15s var(--ease), background-color .15s ease, color .15s ease, border-color .15s ease, box-shadow .15s ease;
+  }
+  html[data-theme=dark] .pill {
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / .05);
+  }
+  .pill:hover:not(:disabled) {
+    @apply tw:bg-soft;
+    border-color: color-mix(in srgb, var(--line-strong) 75%, var(--t3));
+  }
+  .pill:focus-visible, .icobtn:focus-visible, .xmod-x:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--ring);
+  }
+  .pill.primary { @apply tw:bg-accent tw:border-transparent tw:text-white; }
+  .pill.danger {
+    @apply tw:text-error tw:bg-sheet;
+    border-color: color-mix(in srgb, var(--red) 34%, var(--line-strong));
+  }
+  .pill.danger:hover:not(:disabled) { background: var(--red-dim); border-color: color-mix(in srgb, var(--red) 50%, var(--line-strong)); }
+  .pill.danger-solid {
+    background: #dc2626;
+    color: #fff;
+    border-color: transparent;
+    box-shadow: 0 1px 2px rgb(220 38 38 / .24), inset 0 1px 0 rgb(255 255 255 / .12);
+  }
+  .pill.danger-solid:hover:not(:disabled) { background: #b91c1c; }
+  html[data-theme=dark] .pill.danger-solid { background: #e5484d; }
+  html[data-theme=dark] .pill.danger-solid:hover:not(:disabled) { background: #dc3545; }
+
+  .pill.sm { @apply tw:h-[31px] tw:px-3 tw:text-[12.5px] tw:gap-[5px] tw:rounded-[8px]; }
+  .pill.xs { @apply tw:h-[26px] tw:px-[9px] tw:text-[11.5px] tw:gap-1 tw:rounded-[7px]; }
+  .pill[disabled], .pill:disabled { @apply tw:pointer-events-none tw:opacity-45; }
+
+  .icobtn {
+    @apply tw:size-[32px] tw:justify-center tw:rounded-[8px] tw:border-0 tw:bg-transparent tw:text-muted;
+    transition: background-color .14s ease, color .14s ease, border-color .14s ease, transform .1s ease;
+  }
+  .icobtn:hover:not(:disabled), .xmod-x:hover, .xsel-opt:hover { @apply tw:text-ink tw:bg-soft; }
+  .pg-tools > .icobtn, .pg-tools > .xmenu .icobtn {
+    width: 36px !important;
+    height: 36px !important;
+    border-radius: var(--r-sm) !important;
+    background: var(--card);
+    box-shadow: 0 1px 2px rgb(15 23 42 / .04);
+  }
+  html[data-theme=dark] .pg-tools > .icobtn, html[data-theme=dark] .pg-tools > .xmenu .icobtn {
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / .05);
+  }
+  .pill .spin, .icobtn .spin, .xsw .knob svg, .spin { animation: spin .85s linear infinite; }
+  .linkish { @apply tw:text-accent tw:text-[12.5px] tw:font-medium tw:bg-transparent tw:border-0 tw:p-0; }
+  .linkish:hover { @apply tw:underline; }
+  .linkish[disabled], .linkish:disabled { @apply tw:opacity-45 tw:cursor-default tw:no-underline; }
+  .clear-btn {
+    @apply tw:border tw:border-divider tw:bg-sheet tw:text-muted tw:text-[11.5px] tw:rounded-[7px] tw:py-1 tw:px-[11px];
+    transition: color .14s ease, border-color .14s ease, background-color .14s ease;
+  }
+  .clear-btn:hover { @apply tw:text-ink tw:border-stroke tw:bg-soft; }
+
+  .tag { @apply tw:gap-[5px] tw:text-[11.5px] tw:font-medium tw:py-[2px] tw:px-[8px] tw:rounded-full tw:whitespace-nowrap; }
+  .tag.blue { @apply tw:bg-tint tw:text-accent; }
+  .tag.green { @apply tw:bg-(--green-dim) tw:text-(--green-bright); }
+  .tag.red { @apply tw:bg-(--red-dim) tw:text-error; }
+  .tag.orange, .hlt-tag { @apply tw:bg-(--orange-dim) tw:text-(--orange-bright); }
+  .tag.gray { @apply tw:bg-soft tw:text-muted; }
+
+  /* 统一输入框与 Radix Select 触发器（36px 高度、9px 圆角、统一蓝色焦点环） */
+  .inp, .xsel-btn {
+    @apply tw:h-9 tw:py-0 tw:bg-field tw:border tw:border-stroke tw:text-ink tw:text-[13px];
+    box-shadow: 0 1px 2px rgb(15 23 42 / .025);
+    transition: border-color .14s ease, box-shadow .14s ease, background-color .14s ease;
+  }
+  html[data-theme=dark] .inp, html[data-theme=dark] .xsel-btn { box-shadow: none; }
+  .inp { @apply tw:px-[11px] tw:rounded-control tw:min-w-0 tw:outline-none; }
+  .inp::placeholder { @apply tw:text-hint tw:text-[12.5px]; }
+  .inp:hover:not(:disabled):not(:focus), .xsel-btn:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--line-strong) 65%, var(--t3));
+  }
+  .inp:focus, .xsel.is-open .xsel-btn, .rx-select-trigger:focus-visible, .rx-select-trigger[data-state=open] {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 3px var(--ring);
+    outline: none;
+  }
+  textarea.inp { @apply tw:h-auto tw:py-2 tw:leading-[1.6] tw:resize-y; }
+  .inp-wrap { @apply tw:relative tw:inline-flex tw:items-center; }
+  .inp-wrap > .ic { @apply tw:pointer-events-none tw:absolute tw:left-[11px] tw:size-3.5 tw:text-hint; }
+  .inp-wrap > .inp { @apply tw:pl-8; }
+  .inp-wrap.fluid { @apply tw:flex; }
+  .inp-wrap.fluid > .inp { @apply tw:flex-1; }
+  .num-inp { @apply tw:w-full tw:tabular-nums; }
+
+  /* Radix UI Select */
+  .xsel { @apply tw:relative tw:inline-block; }
+  .xsel-btn {
+    @apply tw:w-full tw:justify-between tw:gap-2 tw:rounded-control tw:px-3 tw:min-w-[108px];
+  }
+  .xsel-btn .ph { @apply tw:text-hint; }
+  .rx-select-value {
+    @apply tw:min-w-0 tw:overflow-hidden tw:text-ellipsis tw:whitespace-nowrap tw:text-left;
+  }
+  .rx-select-icon { @apply tw:inline-flex tw:items-center tw:shrink-0 tw:text-muted; }
+  .xsel-btn .arrow { @apply tw:transition-transform tw:duration-150; }
+  .xsel.is-open .arrow, .rx-select-trigger[data-state=open] .arrow { @apply tw:rotate-180 tw:text-accent; }
+  .rx-select-trigger[data-disabled] { @apply tw:opacity-50 tw:cursor-not-allowed; }
+
+  /* Radix UI Switch（统一全站：无外框冗余，柔和弹性位移） */
+  .xsw-host { @apply tw:inline-flex tw:items-center tw:shrink-0; }
+  .cfg-page .set-row > .xsw-host { flex: none; }
+  .xsw {
+    --w: 36px;
+    --h: 20px;
+    --k: 16px;
+    @apply tw:relative tw:inline-flex tw:items-center tw:p-0 tw:w-(--w) tw:h-(--h) tw:rounded-full tw:border-0 tw:shrink-0;
+    background: var(--line-strong);
+    box-shadow: inset 0 1px 2px rgb(15 23 42 / .12);
+    transition: background-color .18s ease, box-shadow .18s ease;
+  }
+  .xsw.sm { --w: 30px; --h: 17px; --k: 13px; }
+  .xsw:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
+  .xsw .knob {
+    @apply tw:block tw:size-(--k) tw:rounded-full tw:bg-white tw:flex tw:items-center tw:justify-center;
+    transform: translateX(2px);
+    box-shadow: 0 1px 3px rgb(15 23 42 / .24);
+    transition: transform .18s cubic-bezier(.22, 1, .36, 1);
+  }
+  .xsw.is-on, .xsw[data-state=checked] {
+    background: var(--green);
+    box-shadow: inset 0 1px 1px rgb(0 0 0 / .08);
+  }
+  html[data-theme=dark] .xsw.is-on, html[data-theme=dark] .xsw[data-state=checked] {
+    background: #1ea870;
+  }
+  .xsw.is-on .knob, .xsw[data-state=checked] .knob {
+    transform: translateX(calc(var(--w) - var(--k) - 2px));
+  }
+  .xsw.is-loading, .xsw.is-disabled { @apply tw:opacity-55 tw:cursor-not-allowed; }
+  .xsw .knob svg { @apply tw:size-2.5 tw:text-secondary; }
+
+  /* 统一 Vue XModal（Teleport 至 body）与 Radix Dialog */
+  .xmod-mask {
+    @apply tw:fixed tw:inset-0 tw:z-200 tw:flex tw:items-center tw:justify-center tw:p-5;
+  }
+  .xmod-card {
+    @apply tw:bg-sheet tw:border tw:border-stroke tw:w-[520px] tw:max-w-[96vw] tw:max-h-[88vh] tw:flex tw:flex-col tw:overflow-hidden;
+    border-radius: 18px;
+    box-shadow: var(--shadow-modal);
+    animation: rxDialogIn .18s var(--ease);
+  }
+  .xmod-head {
+    @apply tw:flex tw:items-center tw:justify-between tw:gap-3 tw:py-4 tw:px-[22px] tw:border-b tw:border-divider;
+  }
+  .xmod-head h3 { @apply tw:m-0 tw:text-[15.5px] tw:font-semibold tw:text-ink tw:leading-snug; }
+  .xmod-x {
+    @apply tw:size-7 tw:rounded-full tw:border-0 tw:bg-soft tw:text-muted tw:flex tw:shrink-0 tw:items-center tw:justify-center;
+    transition: background-color .14s ease, color .14s ease;
+  }
+  .xmod-body { @apply tw:py-[18px] tw:px-[22px] tw:overflow-y-auto; }
+  .xmod-foot {
+    @apply tw:flex tw:justify-end tw:items-center tw:gap-2 tw:py-3.5 tw:px-[22px] tw:border-t tw:border-divider;
+  }
+
+  /* 分段按钮、表格与统计卡细节对齐 */
+  .segpills {
+    border-radius: 10px;
+    padding: 3px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+  }
+  .segpills button {
+    border-radius: 7px;
+    font-weight: 500;
+    transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
+  }
+  .segpills button.on {
+    background: var(--card);
+    color: var(--t1);
+    box-shadow: 0 1px 2px rgb(15 23 42 / .07);
+    font-weight: 600;
+  }
+  .pose-page .statrow {
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow);
+  }
+  .studio-library .rec-fts {
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+    align-items: center;
+  }
+  .studio-library .rec-fts .tgl {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--t2);
+  }
+  .studio-library .rec-fts .more {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+  }
+  .studio-library .rec-fts .more:hover {
+    border-color: color-mix(in srgb, var(--blue) 32%, var(--line));
+  }
+}
+
+/* ==================== 全局浮层（Radix Portal / Vue Teleport / Sonner / cmdk） ==================== */
+.rx-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.rx-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 205;
+  background: rgb(15 23 42 / .34);
+  backdrop-filter: blur(6px);
+  animation: rxFadeIn .16s ease-out;
+}
+html[data-theme=dark] .rx-overlay {
+  background: rgb(5 8 15 / .56);
+}
+.rx-overlay[data-state=closed] {
+  animation: rxFadeOut .14s ease-in;
+}
+
+/* Radix Select 下拉面板 & Vue Teleport XMenu 共享同一套浮层规范 */
+.rx-select-content,
+.xmenu-pop-portal {
+  z-index: 240;
+  min-width: 152px;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 4px;
+  box-shadow: var(--shadow-pop);
+  transform-origin: var(--radix-select-content-transform-origin, top center);
+  animation: rxPopIn .14s var(--ease);
+}
+.rx-select-content {
+  min-width: var(--radix-select-trigger-width);
+  max-height: min(300px, var(--radix-select-content-available-height, 300px));
+  overflow: hidden;
+}
+.rx-select-viewport {
+  padding: 1px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.rx-select-scroll {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  color: var(--t3);
+  background: var(--card);
+}
+.rx-select-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--t2);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: background-color .1s ease, color .1s ease;
+}
+.rx-select-item[data-highlighted] {
+  background: var(--panel-2);
+  color: var(--t1);
+}
+.rx-select-item[data-state=checked] {
+  color: var(--blue);
+  font-weight: 600;
+}
+.rx-select-item[data-disabled] {
+  opacity: .42;
+  pointer-events: none;
+}
+.rx-select-check {
+  display: inline-flex;
+  align-items: center;
+  color: var(--blue);
+  flex-shrink: 0;
+}
+
+/* Vue Teleport 菜单项（与 Radix DropdownMenu 保持一致的密度与间距） */
+.xmenu-pop-portal {
+  position: fixed;
+  z-index: 230;
+  min-width: 164px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.xmenu-pop-portal .xmenu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7.5px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--t1);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color .12s ease, color .12s ease;
+}
+.xmenu-pop-portal .xmenu-item:hover:not([disabled]) {
+  background: var(--panel-2);
+}
+.xmenu-pop-portal .xmenu-item .ic {
+  width: 14px;
+  height: 14px;
+  color: var(--t3);
+  flex-shrink: 0;
+}
+.xmenu-pop-portal .xmenu-item.is-danger {
+  color: var(--red);
+}
+.xmenu-pop-portal .xmenu-item.is-danger .ic {
+  color: var(--red);
+}
+.xmenu-pop-portal .xmenu-item.is-danger:hover:not([disabled]) {
+  background: var(--red-dim);
+}
+.xmenu-pop-portal .xmenu-item[disabled] {
+  opacity: .42;
+  pointer-events: none;
+}
+
+/* Teleport 抽屉（统一阴影、边线与平滑滑入） */
+body > .xdrw-portal .xdrw-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 195;
+  background: rgb(15 23 42 / .32);
+  backdrop-filter: blur(5px);
+}
+html[data-theme=dark] body > .xdrw-portal .xdrw-mask {
+  background: rgb(5 8 15 / .54);
+}
+body > .xdrw-portal .xdrw {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 196;
+  max-width: 96vw;
+  background: var(--card);
+  border-left: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+}
+
+/* Radix Dialog 与 AlertDialog 面板 */
+.rx-dialog-content,
+.rx-alert-content {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 215;
+  transform: translate(-50%, -50%);
+  max-width: calc(100vw - 28px);
+  max-height: calc(100dvh - 36px);
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 18px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: none;
+  animation: rxCenterIn .18s var(--ease);
+}
+.rx-alert-content {
+  z-index: 225;
+  width: 432px;
+}
+.rx-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 22px 15px;
+  border-bottom: 1px solid var(--line);
+}
+.rx-dialog-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--t1);
+  line-height: 1.4;
+}
+.rx-dialog-desc {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--t3);
+  line-height: 1.5;
+}
+.rx-dialog-desc code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--panel-2);
+  padding: 1px 5px;
+  border-radius: 5px;
+  color: var(--t1);
+}
+.rx-dialog-body {
+  padding: 18px 22px;
+  overflow-y: auto;
+}
+.rx-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 22px;
+  border-top: 1px solid var(--line);
+}
+
+.rx-alert-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  padding: 22px 22px 16px;
+}
+.rx-alert-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.rx-alert-badge.is-danger {
+  background: var(--red-dim);
+  color: var(--red);
+}
+.rx-alert-copy {
+  min-width: 0;
+  flex: 1;
+}
+.rx-alert-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--t1);
+  line-height: 1.4;
+}
+.rx-alert-desc {
+  margin: 7px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--t2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.rx-alert-html {
+  padding: 20px 22px 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--t2);
+}
+.rx-alert-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 13px 22px 18px;
+}
+
+/* 真正 cmdk + Radix Dialog 命令面板 */
+.rx-cmdk-overlay {
+  z-index: 210;
+}
+.rx-cmdk-dialog {
+  position: fixed;
+  top: 14vh;
+  left: 50%;
+  z-index: 212;
+  transform: translateX(-50%);
+  width: min(568px, calc(100vw - 24px));
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  outline: none;
+  animation: rxCmdkIn .16s var(--ease);
+}
+.rx-cmdk {
+  display: flex;
+  flex-direction: column;
+}
+.rx-cmdk-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  height: 49px;
+  border-bottom: 1px solid var(--line);
+}
+.rx-cmdk-search-ic {
+  color: var(--t3);
+  flex-shrink: 0;
+}
+.rx-cmdk-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--t1);
+  font-size: 14px;
+  font-family: inherit;
+  outline: none;
+}
+.rx-cmdk-input::placeholder {
+  color: var(--t4);
+}
+.rx-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--t3);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  line-height: 1;
+}
+.rx-cmdk-list {
+  max-height: min(380px, 56vh);
+  overflow-y: auto;
+  padding: 6px;
+}
+.rx-cmdk-empty {
+  padding: 32px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--t3);
+}
+.rx-cmdk-group [cmdk-group-heading] {
+  padding: 8px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--t3);
+  letter-spacing: .02em;
+}
+.rx-cmdk-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 13px;
+  color: var(--t1);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color .1s ease, color .1s ease;
+}
+.rx-cmdk-item[data-selected=true] {
+  background: var(--blue-dim);
+  color: var(--blue);
+}
+.rx-cmdk-item-ic {
+  width: 15px;
+  height: 15px;
+  color: var(--t3);
+  flex-shrink: 0;
+}
+.rx-cmdk-item[data-selected=true] .rx-cmdk-item-ic {
+  color: var(--blue);
+}
+.rx-cmdk-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.rx-cmdk-desc {
+  font-size: 12px;
+  color: var(--t3);
+  white-space: nowrap;
+  max-width: 44%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rx-cmdk-enter {
+  opacity: 0;
+  color: var(--blue);
+  flex-shrink: 0;
+  transition: opacity .1s ease;
+}
+.rx-cmdk-item[data-selected=true] .rx-cmdk-enter {
+  opacity: 1;
+}
+.rx-cmdk-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.rx-cmdk-foot span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Radix Tabs 统一样式 */
+.rx-tabs-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.rx-tabs-list.is-compact {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+  margin-bottom: 10px;
+}
+.rx-tabs-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.rx-tabs-list.is-compact .rx-tabs-trigger {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.rx-tabs-trigger:hover {
+  color: var(--t1);
+}
+.rx-tabs-trigger[data-state=active] {
+  background: var(--card);
+  color: var(--t1);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(15 23 42 / .08);
+}
+html[data-theme=dark] .rx-tabs-trigger[data-state=active] {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .06);
+}
+.rx-tab-count {
+  font-size: 11px;
+  line-height: 17px;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--panel-3);
+  color: var(--t2);
+  font-variant-numeric: tabular-nums;
+}
+.rx-tabs-trigger[data-state=active] .rx-tab-count {
+  background: var(--blue-dim);
+  color: var(--blue);
+}
+
+/* Radix DropdownMenu 统一样式 */
+.rx-inline-host,
+.rx-inline-host > div {
+  display: inline-flex !important;
+  align-items: center;
+  width: auto !important;
+  height: auto !important;
+}
+.rx-portal-host {
+  display: contents;
+}
+.rx-menu-trigger.is-toolbar {
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  color: var(--t2);
+  box-shadow: 0 1px 2px rgb(15 23 42 / .04);
+}
+html[data-theme=dark] .rx-menu-trigger.is-toolbar {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .05);
+}
+.rx-menu-trigger.is-toolbar:hover,
+.rx-menu-trigger.is-toolbar[data-state=open] {
+  background: var(--panel-2);
+  color: var(--t1);
+}
+.rx-menu-content {
+  z-index: 240;
+  min-width: 168px;
+  background: var(--card);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  padding: 4px;
+  box-shadow: var(--shadow-pop);
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin, top right);
+  animation: rxPopIn .14s var(--ease);
+}
+.rx-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7.5px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--t1);
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: background-color .1s ease, color .1s ease;
+}
+.rx-menu-item[data-highlighted] {
+  background: var(--panel-2);
+}
+.rx-menu-item[data-disabled] {
+  opacity: .42;
+  pointer-events: none;
+}
+.rx-menu-ic {
+  color: var(--t3);
+  flex-shrink: 0;
+}
+.rx-menu-item[data-highlighted] .rx-menu-ic {
+  color: var(--t1);
+}
+.rx-menu-item.is-danger {
+  color: var(--red);
+}
+.rx-menu-item.is-danger .rx-menu-ic {
+  color: var(--red);
+}
+.rx-menu-item.is-danger[data-highlighted] {
+  background: var(--red-dim);
+  color: var(--red);
+}
+.rx-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+
+/* Radix Side Sheet（主播详情抽屉） */
+.rx-sheet-overlay {
+  z-index: 205;
+}
+.rx-sheet-content {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 215;
+  width: min(528px, 96vw);
+  background: var(--card);
+  border-left: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  outline: none;
+  animation: rxSheetIn .22s cubic-bezier(.22, 1, .36, 1);
+}
+.rx-sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.rx-sheet-thumb {
+  width: 68px;
+  height: 40px;
+  border-radius: 9px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  display: grid;
+  place-items: center;
+  color: var(--t2);
+  font-weight: 600;
+  font-size: 16px;
+}
+.rx-sheet-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.rx-sheet-id {
+  flex: 1;
+  min-width: 0;
+}
+.rx-sheet-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rx-sheet-title {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--t1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rx-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  background: var(--panel-2);
+  color: var(--t2);
+  flex-shrink: 0;
+}
+.rx-live-pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--t4);
+}
+.rx-live-pill.is-live {
+  background: var(--red-dim);
+  color: var(--red);
+}
+.rx-live-pill.is-live i {
+  background: var(--red);
+}
+.rx-live-pill.is-paused {
+  background: var(--orange-dim);
+  color: var(--orange-bright);
+}
+.rx-live-pill.is-paused i {
+  background: var(--orange-bright);
+}
+.rx-sheet-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--t3);
+}
+.rx-sheet-ext {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--blue);
+  text-decoration: none;
+  margin-left: 2px;
+}
+.rx-sheet-ext:hover {
+  text-decoration: underline;
+}
+.rx-sheet-tabs {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.rx-sheet-tabbar {
+  padding: 12px 20px 0;
+}
+.rx-sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 20px 20px;
+}
+.rx-sheet-pane {
+  outline: none;
+  display: grid;
+  gap: 16px;
+}
+.rx-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.rx-toggle-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.rx-toggle-lb {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--t1);
+}
+.rx-toggle-sub {
+  font-size: 11px;
+  color: var(--t3);
+  margin-top: 2px;
+}
+.rx-kv-group,
+.rx-policy-sec {
+  display: grid;
+  gap: 0;
+}
+.rx-kv-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--t3);
+  margin-bottom: 8px;
+}
+.rx-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.rx-kv-row > span {
+  color: var(--t3);
+  flex-shrink: 0;
+}
+.rx-kv-row > b {
+  color: var(--t1);
+  font-weight: 500;
+  text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rx-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.rx-err-text {
+  color: var(--red) !important;
+}
+.rx-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 12px;
+}
+.rx-form-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.rx-form-field > span,
+.rx-field-label-row > span:first-child {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--t2);
+}
+.rx-sheet-pane .inp,
+.rx-dialog-body .inp {
+  background: var(--panel-2);
+  border-color: var(--line);
+  box-shadow: none;
+}
+.rx-sheet-pane .inp:focus,
+.rx-dialog-body .inp:focus {
+  background: var(--panel);
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+.rx-time-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rx-time-range .inp {
+  flex: 1;
+}
+.rx-time-range > span {
+  font-size: 12px;
+  color: var(--t3);
+}
+.rx-policy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font-size: 12px;
+  color: var(--t3);
+  transition: border-color .15s ease, background-color .15s ease;
+}
+.rx-policy-bar.is-dirty {
+  border-color: color-mix(in srgb, var(--blue) 34%, var(--line));
+  background: color-mix(in srgb, var(--blue-dim) 45%, var(--card));
+  color: var(--t1);
+}
+.rx-policy-bar-acts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.rx-upload-list {
+  display: grid;
+  gap: 10px;
+}
+.rx-upload-item {
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.rx-upload-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.rx-upload-ic {
+  color: var(--blue);
+  flex-shrink: 0;
+}
+.rx-upload-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--t1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rx-upload-st {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--t3);
+  white-space: nowrap;
+}
+.rx-upload-st.is-uploading { color: var(--blue); }
+.rx-upload-st.is-synced { color: var(--green-bright); }
+.rx-upload-st.is-failed { color: var(--red); }
+.rx-upload-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.rx-upload-bar > div {
+  flex: 1;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+.rx-upload-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--blue);
+}
+.rx-upload-bar i.g { background: var(--green); }
+.rx-upload-bar i.r { background: var(--red); }
+.rx-sheet-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 13px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--card);
+}
+.rx-sheet-del {
+  margin-left: auto;
+}
+
+/* 录制统计 / 批量添加 / 容器日志 Radix Dialog */
+.rx-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 0 !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 13px;
+  background: var(--panel-2) !important;
+  margin-bottom: 18px;
+  overflow: hidden;
+}
+.rx-stat-strip > div {
+  padding: 14px 16px;
+}
+.rx-stat-strip > div + div {
+  border-left: 1px solid var(--line);
+}
+.rx-stat-strip span {
+  display: block;
+  font-size: 12px;
+  color: var(--t3);
+}
+.rx-stat-strip strong {
+  display: block;
+  margin-top: 4px;
+  font-size: 21px;
+  font-weight: 600;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+.rx-stat-strip strong.is-accent {
+  color: var(--blue);
+}
+.rx-bar-list {
+  display: grid;
+  gap: 9px;
+  outline: none;
+}
+.rx-bar-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) 128px;
+  align-items: center;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.rx-bar-label {
+  color: var(--t2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rx-bar-track {
+  display: block;
+  height: 7px;
+  border-radius: 99px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+.rx-bar-track i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  transition: width .28s var(--ease);
+}
+.rx-bar-track i.is-mint { background: var(--mint); }
+.rx-bar-track i.is-blue { background: var(--blue); }
+.rx-bar-val {
+  text-align: right;
+  color: var(--t2);
+  white-space: nowrap;
+}
+.rx-info-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--t2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.rx-info-note svg {
+  color: var(--blue);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+.rx-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rx-count-pill {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--t3);
+  font-variant-numeric: tabular-nums;
+}
+.rx-count-pill.is-ok {
+  background: var(--blue-dim);
+  color: var(--blue);
+  font-weight: 550;
+}
+.rx-count-pill.is-err {
+  background: var(--red-dim);
+  color: var(--red);
+  font-weight: 600;
+}
+.rx-mono-ta {
+  width: 100%;
+  font-family: var(--font-mono) !important;
+  font-size: 12.5px !important;
+  line-height: 1.6;
+}
+.rx-log-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.rx-log-term {
+  height: min(52vh, 460px);
+  overflow-y: auto;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  padding: 8px 12px;
+  font: 12px/1.65 var(--font-mono);
+  color: var(--t1);
+}
+.rx-log-line {
+  padding: 3px 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.rx-log-line:last-child { border-bottom: 0; }
+.rx-log-line.is-err { color: var(--red); }
+.rx-log-line.is-warn { color: var(--orange-bright); }
+
+/* 精修内置引擎全局设置弹窗、Cookie 卡片与图片预览的统一视觉细节 */
+.xmod-body .fsw {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  margin-bottom: 10px;
+}
+.xmod-body .frm-divider {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--t3);
+  margin: 16px 0 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  letter-spacing: .01em;
+}
+.xmod-body .frm-divider::before,
+.xmod-body .frm-divider::after {
+  display: none !important;
+}
+.xmod-body .frm-divider:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.xmod-body .studio-settings-tabs {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 3px;
+  margin-bottom: 16px;
+}
+.xmod-body .studio-settings-tabs button {
+  min-height: 30px;
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+}
+.xmod-body .studio-settings-tabs button[aria-pressed=true] {
+  background: var(--card);
+  color: var(--t1);
+  box-shadow: 0 1px 2px rgb(15 23 42 / .07);
+}
+.xmod-body .f-item > label {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--t2);
+  margin-bottom: 6px;
+}
+.xmod-body .inp {
+  background: var(--panel-2);
+  border-color: var(--line);
+  box-shadow: none;
+}
+.xmod-body .inp:focus {
+  background: var(--panel);
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+.xmod-body .ck-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--t2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin-bottom: 14px;
+}
+.xmod-body .ck-card {
+  padding: 13px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  margin-bottom: 10px;
+}
+.xmod-body .ck-card textarea.inp {
+  margin-top: 9px;
+  min-height: 68px;
+  font: 12px/1.55 var(--font-mono);
+}
+.img-preview {
+  backdrop-filter: blur(10px);
+  background: rgb(9 13 22 / .82) !important;
+}
+.img-preview img {
+  border-radius: 14px !important;
+  border: 1px solid rgb(255 255 255 / .12);
+}
+
+/* 直播任务卡片克制阴影与细节对齐 */
+.studio-library .rec-card:is(:hover, :focus-within) {
+  border-color: var(--line-strong);
+  box-shadow: 0 8px 22px -6px rgb(15 23 42 / .10), 0 2px 6px -2px rgb(15 23 42 / .04);
+}
+html[data-theme=dark] .studio-library .rec-card:is(:hover, :focus-within) {
+  box-shadow: 0 10px 26px -6px rgb(0 0 0 / .45);
+}
+
+@keyframes rxSheetIn {
+  from { opacity: .4; transform: translateX(24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@media (max-width: 580px) {
+  .rx-toggle-grid { grid-template-columns: minmax(0, 1fr); }
+  .rx-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .rx-stat-strip { grid-template-columns: minmax(0, 1fr); }
+  .rx-stat-strip > div + div { border-left: 0; border-top: 1px solid var(--line); }
+  .rx-bar-row { grid-template-columns: 74px minmax(0, 1fr) 104px; gap: 8px; }
+}
+
+/* Sonner Toast 融合主题（克制、清晰、绝不遮挡顶部导航栏） */
+[data-sonner-toaster] {
+  z-index: 250 !important;
+  font-family: inherit !important;
+}
+[data-sonner-toast].rx-toast {
+  background: var(--card) !important;
+  border: 1px solid var(--line-strong) !important;
+  color: var(--t1) !important;
+  border-radius: 12px !important;
+  box-shadow: var(--shadow-pop) !important;
+  padding: 11px 14px !important;
+  font-size: 13px !important;
+  line-height: 1.45 !important;
+}
+[data-sonner-toast] .rx-toast-desc {
+  color: var(--t2) !important;
+  font-size: 12px !important;
+  margin-top: 2px !important;
+}
+.rx-toast-ic.is-success { color: var(--green); }
+.rx-toast-ic.is-error { color: var(--red); }
+.rx-toast-ic.is-warning { color: var(--orange-bright); }
+.rx-toast-ic.is-info { color: var(--blue); }
+
+@keyframes rxFadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes rxFadeOut { from { opacity: 1; } to { opacity: 0; } }
+@keyframes rxPopIn {
+  from { opacity: 0; transform: translateY(-3px) scale(.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes rxDialogIn {
+  from { opacity: 0; transform: translateY(6px) scale(.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes rxCenterIn {
+  from { opacity: 0; transform: translate(-50%, -48%) scale(.97); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+@keyframes rxCmdkIn {
+  from { opacity: 0; transform: translate(-50%, -6px) scale(.98); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rx-overlay, .rx-select-content, .rx-menu-content, .rx-sheet-content, .xmenu-pop-portal, .rx-dialog-content, .rx-alert-content, .rx-cmdk-dialog, .xmod-card,
+  .mod-enter-active, .mod-leave-active, .mod-enter-active .xmod-card, .mod-leave-active .xmod-card,
+  .drw-enter-active .xdrw-mask, .drw-leave-active .xdrw-mask, .drw-enter-active .xdrw, .drw-leave-active .xdrw {
+    animation: none !important;
+    transition: none !important;
+  }
+}

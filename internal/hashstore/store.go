@@ -3,8 +3,10 @@
 package hashstore
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"log"
 	"os"
@@ -35,6 +37,22 @@ func (s *Store) Repath(path string) {
 
 // FileHash 计算文件 SHA-256 十六进制串；失败返回空串。
 func FileHash(path string) string {
+	return FileHashContext(context.Background(), path)
+}
+
+// UploadKey 绑定完整目标和内容。旧库中只有内容哈希的记录不能作为删源凭据。
+// 仍按行保存，避免明文持久化账号、地址以及文件名。
+func UploadKey(server, account, remotePath, digest string) string {
+	if digest == "" || remotePath == "" {
+		return ""
+	}
+	fields, _ := json.Marshal([4]string{strings.TrimRight(server, "/"), account, remotePath, digest})
+	sum := sha256.Sum256(fields)
+	return "v2:" + hex.EncodeToString(sum[:])
+}
+
+// FileHashContext 允许停止操作中断大文件读取。
+func FileHashContext(ctx context.Context, path string) string {
 	f, err := os.Open(path)
 	if err != nil {
 		log.Printf("[HASH][ERR] 无法打开文件计算哈希 %s: %v", path, err)
@@ -42,9 +60,22 @@ func FileHash(path string) string {
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		log.Printf("[HASH][ERR] 读取文件计算哈希失败 %s: %v", path, err)
-		return ""
+	buf := make([]byte, 128*1024)
+	for {
+		if ctx.Err() != nil {
+			return ""
+		}
+		n, err := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			log.Printf("[HASH][ERR] 读取文件计算哈希失败 %s: %v", path, err)
+			return ""
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -81,7 +112,9 @@ func (s *Store) Save(hash string) {
 	if hash == "" {
 		return
 	}
-	s.cache.Store(hash, struct{}{})
+	if _, exists := s.cache.LoadOrStore(hash, struct{}{}); exists {
+		return
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -59,13 +59,87 @@ func TestOpenListLoginAndPut(t *testing.T) {
 
 func TestOpenListLoginFail(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"code":401}`))
-	}))
-	defer srv.Close()
-	c := NewOpenListClient(srv.URL, "u", "p", srv.Client())
-	if err := c.Login(context.Background()); err == nil {
-		t.Fatal("expected login error")
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"business 401", http.StatusOK, `{"code":401}`},
+		{"http 500 with code 200", http.StatusInternalServerError, `{"code":200,"data":{"token":"tok"}}`},
+		{"html login page", http.StatusOK, `<html>login</html>`},
+		{"empty token", http.StatusOK, `{"code":200,"data":{"token":""}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			c := NewOpenListClient(srv.URL, "u", "p", srv.Client())
+			if err := c.Login(context.Background()); err == nil {
+				t.Fatalf("%s: expected login error", tc.name)
+			}
+			if c.Token() != "" {
+				t.Fatalf("%s: token should remain empty, got %q", tc.name, c.Token())
+			}
+		})
+	}
+}
+
+func TestPutRequiresExplicitSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"ok", 200, `{"code":200}`, true},
+		{"html", 200, "<html>login</html>", false},
+		{"no code", 200, `{"message":"failed"}`, false},
+		{"zero", 200, `{"code":0}`, false},
+		{"empty", 200, "", false},
+		{"trailing", 200, `{"code":200}error`, false},
+		{"business failure", 200, `{"code":500}`, false},
+		{"http failure", 500, `{"code":200}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			c := NewOpenListClient(srv.URL, "", "", srv.Client())
+			res, err := c.Put(context.Background(), "/test", strings.NewReader("x"), 1)
+			if ok := err == nil && res != nil && res.OK(); ok != tc.want {
+				t.Fatalf("res=%+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestBoundClientKeepsDestination(t *testing.T) {
+	c := NewOpenListClient("https://first.invalid/", "first", "", nil)
+	c.token = "test-token"
+	bound, server, account := c.Bound()
+	c.SetCredentials("https://second.invalid", "second", "")
+	if c.Token() != "" || bound.Token() == "" || server != "https://first.invalid" || account != "first" {
+		t.Fatal("更换目标时沿用了错误的令牌或账号")
+	}
+}
+
+func TestCheckPathUnambiguousMetadata(t *testing.T) {
+	for _, body := range []string{
+		`{"code":200,"data":{"size":123,"hash_info":{"SHA-256":"abc"}}}`,
+		`{"code":200,"data":{"size":123,"hashinfo":"{\"sha256\":\"abc\"}"}}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) }))
+		c := NewOpenListClient(srv.URL, "", "", srv.Client())
+		res, err := c.CheckPath(context.Background(), "/test")
+		srv.Close()
+		if err != nil || !res.Exists || res.IsDir || res.Size != 123 || res.SHA256 != "abc" {
+			t.Fatalf("res=%+v err=%v", res, err)
+		}
 	}
 }
 

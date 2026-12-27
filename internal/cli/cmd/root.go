@@ -155,6 +155,8 @@ func NewRoot() *cobra.Command {
 		// 鉴权与多服务器
 		newLoginCmd(), newLogoutCmd(), newWhoamiCmd(),
 		newProfileCmd(), newTopUseCmd(),
+		// AI 接口与 MCP 桥接
+		newAICmd(), newMCPCmd(),
 		// 工具
 		newVersionCmd(), newCompletionCmd(),
 	)

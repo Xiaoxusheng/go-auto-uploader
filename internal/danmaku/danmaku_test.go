@@ -14,7 +14,128 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"upload/internal/scanner"
 )
+
+func TestXMLStaysPrivateUntilClosed(t *testing.T) {
+	dir := t.TempDir()
+	w := NewSegmentWriter(dir, "test_", "test_000.ts", time.Now())
+	t.Cleanup(func() { _ = w.Close() })
+	if err := w.Write(Event{Text: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	xmlPath := filepath.Join(dir, "test_000.xml")
+	old := time.Now().Add(-3 * time.Minute)
+	if _, err := os.Stat(xmlPath); !os.IsNotExist(err) {
+		t.Fatalf("未收尾 XML 已发布: %v", err)
+	}
+	if err := os.Chtimes(xmlPath+".part", old, old); err != nil {
+		t.Fatal(err)
+	}
+	opts := scanner.Options{Dirs: []string{dir}}
+	if got := scanner.Scan(t.Context(), opts); len(got.Candidates) != 0 {
+		t.Fatalf("临时文件被入队: %+v", got)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(xmlPath + ".part"); !os.IsNotExist(err) {
+		t.Fatalf("临时文件未被移除: %v", err)
+	}
+	for _, path := range []string{xmlPath, CompanionASSPath(xmlPath)} {
+		b, err := os.ReadFile(path)
+		if err != nil || !bytes.Contains(b, []byte("first")) {
+			t.Fatalf("收尾不完整 %s: %v", path, err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := scanner.Scan(t.Context(), opts); len(got.Candidates) != 2 {
+		t.Fatalf("完成的 XML 和 ASS 未进入扫描结果: %+v", got)
+	}
+	if _, count, err := ReadDensitySeries(xmlPath, 30); err != nil || count != 1 {
+		t.Fatalf("高光读取弹幕失败: %d / %v", count, err)
+	}
+}
+
+func TestXMLPublishFailureCannotGenerateASS(t *testing.T) {
+	dir := t.TempDir()
+	w := NewSegmentWriter(dir, "test_", "test_000.ts", time.Now())
+	t.Cleanup(func() { _ = w.Close() })
+	if err := w.Write(Event{Text: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟收尾过程中磁盘写失败。
+	if err := w.curFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("XML 收尾错误被吞掉")
+	}
+	for _, ext := range []string{".xml", ".ass"} {
+		if _, err := os.Stat(filepath.Join(dir, "test_000"+ext)); !os.IsNotExist(err) {
+			t.Fatalf("失败后仍发布了 %s: %v", ext, err)
+		}
+	}
+}
+
+func TestLateChatIsRelativeToItsOwnSegment(t *testing.T) {
+	for _, firstHadChat := range []bool{true, false} {
+		name := "首条弹幕在第二片"
+		if firstHadChat {
+			name = "两片均有弹幕"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			now := time.Now()
+			createSegment := func(name string, ts time.Time) string {
+				t.Helper()
+				path := filepath.Join(dir, name)
+				if err := os.WriteFile(path, []byte("ts"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, ts, ts); err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			start := now.Add(-4 * time.Minute)
+			first := createSegment("a_000.ts", start)
+			w := NewSegmentWriter(dir, "a", filepath.Base(first), start)
+			t.Cleanup(func() { _ = w.Close() })
+			if firstHadChat {
+				if err := w.Write(Event{Text: "first"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			second := createSegment("a_001.ts", now.Add(-30*time.Second))
+			if err := w.RefreshSegment(); err != nil {
+				t.Fatal(err)
+			}
+			if firstHadChat {
+				if _, err := os.Stat(CompanionXMLPath(first)); err != nil {
+					t.Fatalf("空闲切片时未发布上一片: %v", err)
+				}
+			}
+			// 模拟 FFmpeg 继续追加，mtime 推进至现在，不能改变当前片的起点。
+			if err := os.Chtimes(second, now, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Write(Event{Text: "late"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			items, err := readXMLDanmakuItems(CompanionXMLPath(second))
+			if err != nil || len(items) != 1 || items[0].offset < 29.9 || items[0].offset > 35 {
+				t.Fatalf("第二片弹幕应出现在第 30 秒左右: %+v / %v", items, err)
+			}
+		})
+	}
+}
 
 func TestSegmentWriterRotateAndReadDensity(t *testing.T) {
 	dir := t.TempDir()

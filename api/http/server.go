@@ -20,10 +20,12 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"upload/internal/aitools"
 	"upload/internal/app"
 	"upload/internal/auth"
 	"upload/internal/cryptox"
 	"upload/internal/fsutil"
+	"upload/internal/mcp"
 	"upload/internal/recorder"
 	"upload/internal/storage"
 )
@@ -54,6 +56,9 @@ type Server struct {
 	rsaKeyPair   *cryptox.RSAKeyPair
 	authSessions *auth.SessionStore
 	docker       *recorder.DockerController
+	aiOnce       sync.Once
+	aiEngine     *aitools.Engine
+	mcpServer    *mcp.Server
 	cachedDisk   int64
 	cachedFFMem  int64
 	sysStatsMu   sync.RWMutex
@@ -92,6 +97,11 @@ func (s *Server) Middleware(next http.Handler) http.Handler {
 
 // Start 启动 HTTP 服务（阻塞）。
 func (s *Server) Start(port int) error {
+	// 先验证证书，避免配置错误时已启动录制协程。
+	webTLS, err := consoleTLS()
+	if err != nil {
+		return err
+	}
 	kp, err := cryptox.GenerateRSAKeyPair()
 	if err != nil {
 		return fmt.Errorf("生成 RSA 密钥失败: %w", err)
@@ -117,6 +127,14 @@ func (s *Server) Start(port int) error {
 	go s.wsDashboardBroadcaster()
 
 	addr := fmt.Sprintf(":%d", port)
+	if webTLS != nil {
+		srv := &http.Server{
+			Addr: addr, Handler: s.Middleware(mux), TLSConfig: webTLS,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		log.Printf("[WEB] HTTPS 控制台监听 %s", addr)
+		return srv.ListenAndServeTLS("", "")
+	}
 	log.Printf("[WEB] 🖥️ 控制台已就绪，本机访问: http://127.0.0.1:%d", port)
 	for _, ip := range lanIPv4s() {
 		log.Printf("[WEB] 🌐 局域网访问: http://%s:%d", ip, port)
@@ -181,6 +199,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 		Vendor:    s.vendor,
 		Extra:     s.extra,
 	})
+	s.registerAIRoutes(mux)
 }
 
 // ---------- crypto helpers ----------
@@ -489,8 +508,15 @@ func (s *Server) buildStatusData() map[string]interface{} {
 	s.sysStatsMu.RLock()
 	diskFree, ffmpegMem := s.cachedDisk, s.cachedFFMem
 	s.sysStatsMu.RUnlock()
+	activeWorkers := atomic.LoadInt64(&app.ActiveWorker)
+	var poolWorkers int32
+	if app.UploadPool != nil {
+		activeWorkers = app.UploadPool.Active()
+		poolWorkers = app.UploadPool.Workers()
+	}
 	return map[string]interface{}{
-		"running": app.IsRunning(), "tokenValid": tokenValid, "workers": cfg.Workers, "dirs": dirs,
+		"running": app.IsRunning(), "tokenValid": tokenValid, "workers": cfg.Workers,
+		"activeWorkers": activeWorkers, "poolWorkers": poolWorkers, "dirs": dirs,
 		"scanningInterval": cfg.ScanInterval, "dynamicInterval": dyn,
 		"nextScanTime": atomic.LoadInt64(&app.NextScanUnix),
 		"rate":         app.CurrentRate(), "dayRate": cfg.DayRate, "nightRate": cfg.NightRate,

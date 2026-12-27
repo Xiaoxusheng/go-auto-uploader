@@ -327,7 +327,7 @@ ucli upload ls                 # 五维队列计数 + 最近 30 分钟内任务�
 ucli upload ls -w              # WS 实时进度条与瞬时速率（等价 ucli upload watch）
 ucli upload watch              # 同上
 ucli upload queue              # 只看五维计数与成功率
-ucli upload retry-fail         # 失败队列重压入等待队列并触发扫描
+ucli upload retry-fail         # 触发重新扫描，暂停或关闭自动上传时拒绝重试，上传成功后清理对应失败记录
 ucli upload clear-fail         # 清空失败队列（默认二次确认）
 ucli upload clear-success      # 清空成功计数展示（不影响远端文件与历史，默认二次确认）
 ```
@@ -536,6 +536,27 @@ chmod 600 /tmp/dy.ck
 ucli cookie set douyin --from-file /tmp/dy.ck
 rm -f /tmp/dy.ck
 ucli cookie health
+```
+
+### 场景 E：AI 接口桥接与终端 Agent 操控（`ucli mcp` / `ucli ai`）
+```bash
+# 1. 以标准 MCP stdio 模式启动本地桥接（供 Claude Desktop / Cursor / Codex / Antigravity 等挂载）
+ucli mcp
+ucli mcp --api-key uai_你的密钥        # 或通过环境变量 UPLOADER_AI_KEY 指定
+
+# 2. 终端 Agent / 脚本直接调用全系统 50+ 个标准化 AI Action
+ucli ai list --json                   # 列出全部可用 Action 与权限
+ucli ai schema recorder_batch_anchors # 查看单个 Action 的完整参数 Schema
+ucli ai run system_health_check --json
+ucli ai run recorder_batch_anchors -d '{"platform":"Bilibili","action":"pause"}' --dry-run
+ucli ai run recorder_delete_anchor -d '{"target":"测试主播"}' --yes
+
+# 3. 签发/吊销 AI API Key、查审计与一键撤销
+ucli ai keys create --name antigravity --scope operate
+ucli ai keys list
+ucli ai keys revoke <key-id>
+ucli ai audit --limit 20
+ucli ai undo
 ```
 
 ---
