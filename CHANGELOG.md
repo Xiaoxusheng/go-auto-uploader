@@ -1,5 +1,22 @@
 # 📝 Go Auto Uploader 迭代更新日志 (Changelog)
 
+### [v2.8.0] - 2026-12-27 (External AI MCP/OpenAPI, Radix UI Console & Security Hardening)
+
+#### 🤖 面向外部 AI 的全动作接口层（`internal/aitools` / `internal/mcp` / `ucli mcp` & `ucli ai`）
+* **双协议开放全量能力**：新增原生 MCP Streamable HTTP 服务（`POST /mcp`，支持 `tools/list`、`tools/call`、`resources/read`）与 OpenAPI 3.1 REST 接口（`/api/v1/ai/*`），覆盖系统、上传、内置录制、外置引擎、高光/姿态门、文件清理、审计与撤销等 10 大域 50 个常驻动作（及可选 B 站投稿动作）。
+* **独立密钥与安全护栏**：支持 SHA-256 哈希落盘的 `uai_*` 独立 API Key、三级 Scope（`read` / `operate` / `admin`）、令牌桶限流、可配置两阶段高危口头确认（`confirm_token`）、敏感凭据严格脱敏、审计流水（`data/ai_audit.jsonl`）与写前快照撤销（`ai_undo_last_write`）。
+* **命令行直连**：`ucli mcp` 提供标准 stdio 桥接供桌面 AI 客户端接入，`ucli ai` 支持通过命令行直接列举与调用 AI 动作。
+
+#### 🛡️ 后端与 MCP 18 项安全与可靠性加固（含 R01–R17 与控制台 HTTPS）
+* **凭据边界与防误操作**：严格绑定 OpenList 账号/密码与目标服务地址（含协议/大小写/默认端口归一化，阻止换服务复用旧密码与跨站重定向带凭据）；严格校验 JSON/Query 控制字段（拒绝非布尔 `dry_run`、重复键与大小写歧义）；未知主播状态直接拒绝；确认码强制绑定稳定目标清单/文件身份与队列版本；Cookie 漏传或 `null` 不再误清空原值；MCP 强制 JSON-RPC 2.0 与合法请求 ID（禁止通知或无 ID 请求进入写动作）；全量确认类工具在 MCP 与 OpenAPI Schema 中统一声明 `confirm_token`。
+* **撤销一致性、落盘原子性与并发安全**：配置撤销升级为字段级 `before` + 写后摘要冲突检测，不覆盖后续无关修改，并同步刷新录制器运行时配置/Cookie 与 OpenList 客户端；快照改为两阶段提交，恢复失败保留重试快照；审计 ID 与快照 ID 统一并准确标记 `undoable`，支持按自然日物理清理过期记录与跨时间戳归档倒序查询；单房间名单与策略操作先落盘校验再发布内存态，重复添加不再静默解除暂停；统一 `uploadQueueMu` 保护上传队列与计数；区分 `pause`（仅停新任务、保留在途上传，控制台与 AI 对齐）与 `stop`（取消在途上传）；统一扫描触发原因重置连续失败计数；`ucli mcp` 对空 502、HTML 错误页与 ID 不匹配返回关联 JSON-RPC 错误。
+* **核心稳定性（R01–R17）与安全传输**：补全 OpenList 响应与同名冲突校验、TS→MP4 不可覆盖发布、弹幕 `.part` 隔离原子落盘、控制台 HTTPS TLS 与 `0600` 配置权限；补齐 01–18 全量单元测试与 Linux `-race` 竞态验证。
+
+#### ✨ Web 控制台 Radix UI 统一升级与品牌视觉精修（`web/console` / `web/index.html`）
+* **永久品牌标识与精密管线舞台**：设计并落地「帧流印记」矢量 Logo（`web/logo.svg` 与 Favicon），以轻量化精密管线舞台 `PipelineStage` 与登录品牌区替代旧版 Three.js 卡通云朵。
+* **组件体系与第 10 页融合**：在原控制台克制布局与明暗主题之上，引入 React 19 + Radix UI（`Select` / `Switch` / `DropdownMenu` / `Dialog` / `AlertDialog` / `Tabs` / `Tooltip`）+ `Sonner` + `cmdk` + 本地 `MiSans VF`，重做主播详情三标签侧滑抽屉、录制统计/批量添加/容器日志弹窗，并无缝融入「AI 接口与密钥」管理页。
+* **10 项微交互与登录体验修复**：补齐 Radix 全站对称退场动效、实时传输柱悬停聚光、管线进度连线点亮与刷新/复制微反馈、顶栏快捷键 Tooltip、直播卡片开关整行可点、大图灯箱顶栏与 ESC 关闭、抽屉未保存关闭拦截与 `Ctrl+S` 快捷保存、低饱和哑光石板空封面、AI 客户端接入片段纠偏；修复登录 401 触发整页刷新隐藏报错的问题并补充首尾空格提醒与卡片轻抖反馈。
+
 ### [v2.7.0] - 2026-12-13 (ucli Colored CLI & Docker Deployment)
 
 #### 🖥️ 新增彩色命令行 & 交互式提示符客户端（`cmd/ucli`）
