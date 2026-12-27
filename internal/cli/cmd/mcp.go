@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 
@@ -71,20 +70,21 @@ func serveMCPStdio(
 			}
 			continue
 		}
-		// 通知类消息服务端回 202 Accepted 或空响应体，stdio 不应输出任何行
-		if status == http.StatusAccepted || len(bytes.TrimSpace(respBody)) == 0 {
+		// 仅通知允许无输出。代理错误、空响应、ID 不匹配均返回与原请求关联的错误。
+		var req struct{ ID json.RawMessage }
+		if json.Unmarshal(line, &req) != nil || len(req.ID) == 0 || string(req.ID) == "null" {
 			continue
 		}
-		if status >= 400 && !looksLikeJSONRPC(respBody) {
-			writeStdioRPCError(out, line, -32001, fmt.Sprintf("MCP 服务端返回 HTTP %d: %s", status, strings.TrimSpace(string(respBody))))
+		if !validStdioReply(respBody, req.ID) {
+			writeStdioRPCError(out, line, -32001, fmt.Sprintf("MCP 服务端未返回有效的 JSON-RPC 响应 (HTTP %d)", status))
 			continue
 		}
-		// 规范化为单行 NDJSON 写到 stdout，防止多行换行破坏 stdio 帧定界
 		var compact bytes.Buffer
-		if json.Compact(&compact, respBody) == nil {
-			_, _ = out.Write(append(compact.Bytes(), '\n'))
-		} else {
-			_, _ = out.Write(append(bytes.TrimSpace(respBody), '\n'))
+		if err := json.Compact(&compact, respBody); err != nil {
+			return err
+		}
+		if _, err := out.Write(append(compact.Bytes(), '\n')); err != nil {
+			return err
 		}
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
@@ -93,13 +93,33 @@ func serveMCPStdio(
 	return nil
 }
 
-func looksLikeJSONRPC(b []byte) bool {
-	var m map[string]any
-	if json.Unmarshal(b, &m) != nil {
+func validStdioReply(b, id json.RawMessage) bool {
+	var m struct {
+		JSONRPC string
+		ID      json.RawMessage
+		Result  json.RawMessage
+		Error   json.RawMessage
+	}
+	if json.Unmarshal(b, &m) != nil || m.JSONRPC != "2.0" || (len(m.Result) == 0) == (len(m.Error) == 0) {
 		return false
 	}
-	_, ok := m["jsonrpc"]
-	return ok
+	gotID := bytes.TrimSpace(m.ID)
+	wantID := bytes.TrimSpace(id)
+	if !bytes.Equal(gotID, wantID) {
+		var got, want string
+		if string(gotID) == "null" || json.Unmarshal(gotID, &got) != nil || json.Unmarshal(wantID, &want) != nil || got != want {
+			return false
+		}
+	}
+	if len(m.Error) > 0 {
+		var rpcErr struct {
+			Code    *int
+			Message *string
+		}
+		return json.Unmarshal(m.Error, &rpcErr) == nil && rpcErr.Code != nil && rpcErr.Message != nil
+	}
+	res := bytes.TrimSpace(m.Result)
+	return len(res) > 0 && res[0] == '{'
 }
 
 func writeStdioRPCError(out io.Writer, rawReq []byte, code int, msg string) {

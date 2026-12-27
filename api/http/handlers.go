@@ -8,12 +8,10 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"upload/internal/app"
@@ -224,9 +222,9 @@ func (s *Server) handleControlStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleControlPause(w http.ResponseWriter, r *http.Request) {
-	app.SetRunning(false)
-	log.Println("[CONTROL] ⏸️ 用户下发指令：暂停系统运行")
-	app.SendWeChatNotify("系统暂停上传通知", "管理员已通过控制台下发指令，系统目前已暂停文件上传。")
+	app.PauseScanning()
+	log.Println("[CONTROL] ⏸️ 用户下发指令：暂停扫描新任务（保留在途上传）")
+	app.SendWeChatNotify("系统暂停上传通知", "管理员已通过控制台下发指令，系统已暂停扫描与新任务调度，在途上传将继续完成。")
 	s.sendJSONSuccess(w, r, nil)
 }
 
@@ -254,8 +252,7 @@ func (s *Server) handleControlRescan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleControlClearFailQueue(w http.ResponseWriter, r *http.Request) {
-	app.QueueFail = sync.Map{}
-	atomic.StoreInt64(&app.QueueFailCount, 0)
+	app.ClearUploadQueue("fail", nil)
 	log.Println("[CONTROL] 🧹 用户下发指令：已清空失败任务队列")
 	s.sendJSONSuccess(w, r, nil)
 }
@@ -277,8 +274,7 @@ func (s *Server) handleControlRetryFailQueue(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleControlClearSuccessQueue(w http.ResponseWriter, r *http.Request) {
-	app.QueueSuccess = sync.Map{}
-	atomic.StoreInt64(&app.QueueSuccessCount, 0)
+	app.ClearUploadQueue("success", nil)
 	log.Println("[CONTROL] 🧹 用户下发指令：已清空成功任务队列展示历史")
 	s.sendJSONSuccess(w, r, nil)
 }
@@ -323,7 +319,11 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var prev config.Config
-		err := app.CfgStore.UpdateAndSave(func(next *config.Config) {
+		var remoteErr error
+		err := app.CfgStore.UpdateAndSaveChecked(func(next *config.Config) error {
+			if remoteErr = remote.ValidateCredentialChange(next.RemoteServer, next.RemoteUser, next.RemotePass, input.RemoteServer, input.RemoteUser, input.RemotePass); remoteErr != nil {
+				return remoteErr
+			}
 			prev = *next
 			*next = input.Config
 			next.DashboardUser = prev.DashboardUser
@@ -341,7 +341,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			next.Bilibili = prev.Bilibili
 			// AI 密钥与接口总闸走独立 /api/v1/ai/* 管理，普通配置保存严禁覆盖。
 			next.AI = prev.AI
+			return nil
 		})
+		if remoteErr != nil {
+			s.sendJSONError(w, r, http.StatusBadRequest, remoteErr.Error())
+			return
+		}
 		if err != nil {
 			log.Printf("[CONTROL][ERR] 保存配置失败: %v", err)
 			s.sendJSONError(w, r, http.StatusInternalServerError, "保存配置失败，原配置未变更")
@@ -389,22 +394,10 @@ func (s *Server) handleCheckRemotePath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cur := app.AppCfg()
-	serverURL := strings.TrimSpace(req.RemoteServer)
-	if serverURL == "" {
-		serverURL = strings.TrimSpace(cur.RemoteServer)
-	}
-	u, perr := url.Parse(serverURL)
-	if perr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		s.sendJSONError(w, r, http.StatusBadRequest, "远端服务器 API 地址无效，请使用 http:// 或 https://")
+	serverURL, user, pass, err := remote.ResolveCheckCredentials(cur.RemoteServer, cur.RemoteUser, cur.RemotePass, req.RemoteServer, req.RemoteUser, req.RemotePass, true)
+	if err != nil {
+		s.sendJSONError(w, r, http.StatusBadRequest, err.Error())
 		return
-	}
-	user := req.RemoteUser
-	if strings.TrimSpace(user) == "" {
-		user = cur.RemoteUser
-	}
-	pass := req.RemotePass
-	if pass == "" {
-		pass = cur.RemotePass
 	}
 	tmpCfg := config.Config{RemoteBasePath: req.RemoteBasePath}
 	resolvedBase := tmpCfg.RemoteBaseDir()

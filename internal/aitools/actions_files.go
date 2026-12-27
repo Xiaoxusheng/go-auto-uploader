@@ -200,9 +200,11 @@ func (e *Engine) registerFileActions() {
 			anchorL := strings.ToLower(strings.TrimSpace(in.Anchor))
 
 			type candidate struct {
-				Path  string `json:"path"`
-				Kind  string `json:"kind"`
-				Bytes int64  `json:"bytes"`
+				Path     string `json:"path"`
+				Kind     string `json:"kind"`
+				Bytes    int64  `json:"bytes"`
+				Modified int64  `json:"modified"`
+				info     fs.FileInfo
 			}
 			targets := make([]candidate, 0)
 			var reclaimBytes int64
@@ -230,10 +232,10 @@ func (e *Engine) registerFileActions() {
 						return nil
 					}
 					fi, serr := d.Info()
-					if serr != nil || fi.ModTime().After(cutoff) {
+					if serr != nil || !fi.Mode().IsRegular() || fi.ModTime().After(cutoff) {
 						return nil
 					}
-					targets = append(targets, candidate{Path: p, Kind: kind, Bytes: fi.Size()})
+					targets = append(targets, candidate{Path: p, Kind: kind, Bytes: fi.Size(), Modified: fi.ModTime().UnixNano(), info: fi})
 					reclaimBytes += fi.Size()
 					return nil
 				})
@@ -253,9 +255,9 @@ func (e *Engine) registerFileActions() {
 				"reclaim_mb":    fmt.Sprintf("%.2f MB", float64(reclaimBytes)/1048576),
 				"sample_files":  previewList,
 			}
-			if blocked, ok := call.CheckDestructiveConfirm(
+			if blocked, ok := call.confirmTargets(
 				fmt.Sprintf("永久删除 %d 个垃圾残留文件，预计释放 %.2f MB", len(targets), float64(reclaimBytes)/1048576),
-				impact,
+				impact, targets,
 			); !ok {
 				return blocked, nil
 			}
@@ -264,6 +266,11 @@ func (e *Engine) registerFileActions() {
 			var freed int64
 			errs := make([]string, 0)
 			for _, t := range targets {
+				fi, statErr := os.Lstat(t.Path)
+				if statErr != nil || !os.SameFile(fi, t.info) || !fi.Mode().IsRegular() || fi.Size() != t.Bytes || fi.ModTime().UnixNano() != t.Modified {
+					errs = append(errs, fmt.Sprintf("%s: 文件发生变化，已跳过", filepath.Base(t.Path)))
+					continue
+				}
 				if err := os.Remove(t.Path); err != nil {
 					errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(t.Path), err))
 				} else {

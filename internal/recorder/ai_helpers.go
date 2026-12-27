@@ -82,6 +82,13 @@ func AddLines(defaultPlatform string, lines []string) AddAnchorsSummary {
 			line = line[:idx]
 		}
 
+		if strings.ContainsAny(customNameFromSuffix, "\r\n") {
+			res.Status = "error"
+			res.Message = "备注名不能包含换行符"
+			summary.Errors++
+			summary.Items = append(summary.Items, res)
+			continue
+		}
 		if customNameFromSuffix == "" {
 			if m := nameRe.FindStringSubmatch(line); len(m) > 1 {
 				customNameFromSuffix = m[1]
@@ -155,10 +162,16 @@ func AddLines(defaultPlatform string, lines []string) AddAnchorsSummary {
 		res.RoomID = roomID
 		res.AnchorName = customName
 
-		if _, exists := builtinActiveTasks.Load(key); exists {
-			res.Status = "duplicate"
-			res.Message = "该直播间已在监控列表中"
-			summary.Duplicates++
+		if err := syncBuiltinAnchorToTxt("insert", platformName, roomID, fullLineToSave); err != nil {
+			if err == errAnchorExists {
+				res.Status = "duplicate"
+				res.Message = "该直播间已存在，保留原状态和策略；如需恢复请显式执行 resume"
+				summary.Duplicates++
+			} else {
+				res.Status = "error"
+				res.Message = fmt.Sprintf("保存监控名单失败: %v", err)
+				summary.Errors++
+			}
 			summary.Items = append(summary.Items, res)
 			continue
 		}
@@ -167,7 +180,6 @@ func AddLines(defaultPlatform string, lines []string) AddAnchorsSummary {
 		if customName != "" {
 			builtinCustomNames.Store(key, customName)
 		}
-		syncBuiltinAnchorToTxt("add", platformName, roomID, fullLineToSave)
 
 		displayName := customName
 		if displayName == "" {
@@ -286,8 +298,10 @@ func ControlAnchor(req AnchorControlInput) (AnchorControlOutput, error) {
 		segmentChanged := cur.SegmentTime != prev.SegmentTime
 		danmakuChanged := cur.Danmaku != prev.Danmaku
 
+		if err := persistBuiltinFlagsToTxt(req.Platform, req.RoomID, cur); err != nil {
+			return out, fmt.Errorf("%w: %w", ErrAnchorPersistence, err)
+		}
 		setBuiltinTaskFlags(req.Platform, req.RoomID, cur)
-		persistBuiltinFlagsToTxt(req.Platform, req.RoomID, cur)
 		if existing, ok := builtinStatusMap.Load(key); ok {
 			task := *(existing.(*BuiltinTaskStatus))
 			task.Record = cur.Record
@@ -321,11 +335,13 @@ func ControlAnchor(req AnchorControlInput) (AnchorControlOutput, error) {
 		}
 
 	case "pause":
+		if err := syncBuiltinAnchorToTxt("pause", req.Platform, req.RoomID, ""); err != nil {
+			return out, fmt.Errorf("%w: %w", ErrAnchorPersistence, err)
+		}
 		builtinTaskStates.Store(key, "paused")
 		if cancel, ok := builtinCancels.Load(key); ok {
 			cancel.(context.CancelFunc)()
 		}
-		syncBuiltinAnchorToTxt("pause", req.Platform, req.RoomID, "")
 		if existing, ok := builtinStatusMap.Load(key); ok {
 			task := *(existing.(*BuiltinTaskStatus))
 			task.IsPaused = true
@@ -335,8 +351,10 @@ func ControlAnchor(req AnchorControlInput) (AnchorControlOutput, error) {
 		out.Message = "已暂停监控与录制"
 
 	case "resume":
+		if err := syncBuiltinAnchorToTxt("resume", req.Platform, req.RoomID, ""); err != nil {
+			return out, fmt.Errorf("%w: %w", ErrAnchorPersistence, err)
+		}
 		builtinTaskStates.Store(key, "running")
-		syncBuiltinAnchorToTxt("resume", req.Platform, req.RoomID, "")
 		if existing, ok := builtinStatusMap.Load(key); ok {
 			task := *(existing.(*BuiltinTaskStatus))
 			task.IsPaused = false
@@ -382,11 +400,13 @@ func ControlAnchor(req AnchorControlInput) (AnchorControlOutput, error) {
 		out.Message = "已触发手动无缝切段续录"
 
 	case "delete":
+		if err := syncBuiltinAnchorToTxt("delete", req.Platform, req.RoomID, ""); err != nil {
+			return out, fmt.Errorf("%w: %w", ErrAnchorPersistence, err)
+		}
 		builtinTaskStates.Store(key, "deleted")
 		if cancel, ok := builtinCancels.Load(key); ok {
 			cancel.(context.CancelFunc)()
 		}
-		syncBuiltinAnchorToTxt("delete", req.Platform, req.RoomID, "")
 		builtinStatusMap.Delete(key)
 		builtinActiveTasks.Delete(key)
 		clearBuiltinDebounce(key)
@@ -404,42 +424,54 @@ func ControlAnchor(req AnchorControlInput) (AnchorControlOutput, error) {
 
 // ControlAll 对全部内置任务执行 pause_all / resume_all，返回受影响任务数。
 func ControlAll(action string) (int, error) {
+	return ControlAllTargets(action, GetBuiltinRecorderTasks())
+}
+
+// ControlAllTargets 只处理已确认的房间。名单热重载或手工编辑发生在预览和
+// 写入之间时，必须退回重新确认，不能把刚加入的房间一并恢复。
+func ControlAllTargets(action string, targets []BuiltinTaskStatus) (int, error) {
 	if action != "pause_all" && action != "resume_all" {
 		return 0, fmt.Errorf("无效全局操作 %q，仅支持 pause_all 或 resume_all", action)
 	}
-	if err := saveAllPaused(action == "pause_all"); err != nil {
-		return 0, fmt.Errorf("更新监控名单失败: %w", err)
-	}
-	affected := 0
-	builtinStatusMap.Range(func(key, value interface{}) bool {
-		task := value.(*BuiltinTaskStatus)
-		parts := strings.SplitN(key.(string), "_", 2)
-		if len(parts) != 2 {
-			return true
+	expected := make(map[string]bool, len(targets))
+	for _, task := range targets {
+		key := task.Platform + "_" + task.RoomID
+		if _, ok := builtinStatusMap.Load(key); !ok {
+			return 0, ErrAnchorSetChanged
 		}
-		platform, roomID := parts[0], parts[1]
+		expected[key] = true
+	}
+	if err := savePausedForTargets(action == "pause_all", expected); err != nil {
+		return 0, err
+	}
+
+	affected := 0
+	for _, target := range targets {
+		key := target.Platform + "_" + target.RoomID
+		value, ok := builtinStatusMap.Load(key)
+		if !ok {
+			continue
+		}
+		task := *value.(*BuiltinTaskStatus)
 		affected++
 		if action == "pause_all" {
 			builtinTaskStates.Store(key, "paused")
 			if cancel, ok := builtinCancels.Load(key); ok {
 				cancel.(context.CancelFunc)()
 			}
-			taskVal := *task
-			taskVal.IsPaused = true
-			taskVal.Status = "已暂停"
-			builtinStatusMap.Store(key, &taskVal)
+			task.IsPaused = true
+			task.Status = "已暂停"
+			builtinStatusMap.Store(key, &task)
 		} else {
 			builtinTaskStates.Store(key, "running")
-			taskVal := *task
-			taskVal.IsPaused = false
-			taskVal.Status = resumeStatusAfterUnpause(taskVal.Status)
-			builtinStatusMap.Store(key, &taskVal)
-			if p := NewBuiltinPlatform(platform); p != nil {
-				wrapperStartMonitorIfNotRunning(p, roomID)
+			task.IsPaused = false
+			task.Status = resumeStatusAfterUnpause(task.Status)
+			builtinStatusMap.Store(key, &task)
+			if p := NewBuiltinPlatform(target.Platform); p != nil {
+				wrapperStartMonitorIfNotRunning(p, target.RoomID)
 			}
 		}
-		return true
-	})
+	}
 	triggerBuiltinBroadcast()
 	return affected, nil
 }
@@ -624,6 +656,30 @@ func ValidateOverseasProxy(proxyVal string) error {
 		return fmt.Errorf("海外代理地址格式非法，请使用 http:// 或 socks5://host:port")
 	}
 	return nil
+}
+
+// RestoreBuiltinSettings 在撤销已成功落盘后同步运行时配置、独立 Cookie 和探活状态。
+// 锁序与 SetPlatformCookie 一致。水印变化复用正常保存时的录制重开流程。
+func RestoreBuiltinSettings(next *BuiltinConfig) {
+	if next == nil {
+		return
+	}
+	builtinCookieMutex.Lock()
+	builtinSettingsMu.Lock()
+	previousWM := Config().VideoWatermarkEnable
+	var prev BuiltinCookieConfig
+	if builtinCookies != nil {
+		prev = *builtinCookies
+	}
+	cookies := next.Cookies
+	SetConfig(next)
+	builtinCookies = &cookies
+	builtinSettingsMu.Unlock()
+	builtinCookieMutex.Unlock()
+	onCookiesUpdated(prev, cookies)
+	if previousWM != next.VideoWatermarkEnable {
+		RestartActiveRecordings()
+	}
 }
 
 // CookieSetFlags 返回各平台是否已配置 Cookie（仅布尔值，绝不暴露明文）。

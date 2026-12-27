@@ -339,9 +339,24 @@ func (s *Server) handleAIInvokeAction(w http.ResponseWriter, r *http.Request) {
 		writePlainJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error_code": "BAD_BODY", "message": "读取请求体失败"})
 		return
 	}
-	opts := aitools.InvokeOptions{
-		DryRun:       strings.EqualFold(r.URL.Query().Get("dry_run"), "true") || r.URL.Query().Get("dry_run") == "1",
-		ConfirmToken: strings.TrimSpace(r.Header.Get("X-Confirm-Token")),
+	opts := aitools.InvokeOptions{ConfirmToken: strings.TrimSpace(r.Header.Get("X-Confirm-Token"))}
+	q, parseErr := url.ParseQuery(r.URL.RawQuery)
+	if vals, ok := q["dry_run"]; ok {
+		if len(vals) != 1 {
+			parseErr = fmt.Errorf("重复字段")
+		} else {
+			switch strings.ToLower(vals[0]) {
+			case "true", "1":
+				opts.DryRun = true
+			case "false", "0":
+			default:
+				parseErr = fmt.Errorf("无效布尔值")
+			}
+		}
+	}
+	if parseErr != nil {
+		writePlainJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error_code": "INVALID_ARGS", "message": "查询参数无效，dry_run 只接受单个布尔值或 0/1"})
+		return
 	}
 	eng, _ := s.ensureAI()
 	res, httpCode := eng.Invoke(r.Context(), caller, actionName, body, opts)

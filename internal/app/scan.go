@@ -137,7 +137,7 @@ func RunOnce(triggerReason string, currentDynamicInterval int) int {
 	}
 
 	for _, t := range collectedTasks {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !IsRunning() {
 			break
 		}
 		if TaskQueue.Enqueue(t.path) {

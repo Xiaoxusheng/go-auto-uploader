@@ -260,3 +260,49 @@ func TestAIKeysScopePatchConfirmUndoAndMCP(t *testing.T) {
 	_ = aitools.ScopeAdmin
 	_ = bytes.NewBuffer
 }
+
+// 覆盖审查项 #03（HTTP Query 参数层）与 #14（控制台 pause 接口不取消在途上传、仅暂停新调度）。
+func TestAIQueryDryRunValidationAndControlPause(t *testing.T) {
+	ts, _, adminToken := setupAITestServer(t, false)
+	adminCli := cliclient.New(ts.URL)
+	adminCli.SetToken(adminToken)
+
+	opKey, err := adminCli.AIKeyCreate(context.Background(), "op-query-test", "operate", true, 60, 0)
+	if err != nil {
+		t.Fatalf("create op key: %v", err)
+	}
+
+	// #03：无效或重复的 ?dry_run= 查询参数必须返回 400 INVALID_ARGS 且不得写入配置。
+	for _, q := range []string{"dry_run=yes", "dry_run=true&dry_run=false"} {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ai/actions/config_patch_global?"+q, strings.NewReader(`{"day_rate":11}`))
+		req.Header.Set("Authorization", "Bearer "+opKey.PlaintextKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("query %s: %v", q, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("query %s expected 400, got %d", q, resp.StatusCode)
+		}
+	}
+	if got := app.AppCfg().DayRate; got != 20 {
+		t.Fatalf("invalid query dry_run mutated DayRate to %d", got)
+	}
+
+	// #14：控制台 /api/v1/control/pause 与 AI pause 对齐，暂停后 IsRunning=false 但不取消在途上传。
+	prevRunning := app.IsRunning()
+	t.Cleanup(func() { app.SetRunning(prevRunning) })
+	app.SetRunning(true)
+
+	pauseReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/control/pause", nil)
+	pauseReq.Header.Set("Authorization", "Bearer "+adminToken)
+	pauseResp, err := http.DefaultClient.Do(pauseReq)
+	if err != nil || pauseResp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/v1/control/pause failed: err=%v resp=%v", err, pauseResp)
+	}
+	pauseResp.Body.Close()
+	if app.IsRunning() {
+		t.Fatal("IsRunning should be false after /api/v1/control/pause")
+	}
+}

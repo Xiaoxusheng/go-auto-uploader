@@ -765,10 +765,17 @@ func (s *Store) Update(fn func(*Config)) {
 
 // UpdateAndSave 在同一锁内生成候选配置。落盘失败时不发布修改。
 func (s *Store) UpdateAndSave(fn func(*Config)) error {
+	return s.UpdateAndSaveChecked(func(c *Config) error { fn(c); return nil })
+}
+
+// UpdateAndSaveChecked 在持锁期间核对最新配置，校验未通过时不改内存或磁盘。
+func (s *Store) UpdateAndSaveChecked(fn func(*Config) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.cfg.clone()
-	fn(&next)
+	if err := fn(&next); err != nil {
+		return err
+	}
 	next.applyDefaults()
 	if err := s.write(next); err != nil {
 		return err

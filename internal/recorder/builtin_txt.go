@@ -1,6 +1,8 @@
 package recorder
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -27,16 +29,31 @@ func rebuildBuiltinLineWithFlags(trimmedLine string, flags BuiltinTaskFlags) str
 	return RebuildLineWithFlags(trimmedLine, flags)
 }
 
-// syncBuiltinAnchorToTxt 依据前端指令对本地配置文件里的内容作增、删、改并落地
-func syncBuiltinAnchorToTxt(action string, platform, roomID string, rawLine string) {
+var errAnchorExists = errors.New("直播间已在监控列表中")
+
+// ErrAnchorPersistence 标记名单读取或保存失败，调用者不得发布未落盘的状态。
+var ErrAnchorPersistence = errors.New("更新内置监控名单失败")
+
+// syncBuiltinAnchorToTxt 旧控制台 add 保留重复添加即恢复的约定。AI insert 只新增，
+// 判重和写入持有同一把名单锁，不依赖有无活跃监控协程。
+func syncBuiltinAnchorToTxt(action string, platform, roomID string, rawLine string) error {
 	builtinAnchorLinesMutex.Lock()
 	defer builtinAnchorLinesMutex.Unlock()
 
+	if action == "insert" {
+		key := platform + "_" + roomID
+		_, active := builtinActiveTasks.Load(key)
+		state, _ := builtinTaskStates.Load(key)
+		_, present := builtinStatusMap.Load(key)
+		if active || present || state == "running" || state == "paused" {
+			return errAnchorExists
+		}
+	}
 	content, err := os.ReadFile("builtin_urls.txt")
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !(os.IsNotExist(err) && (action == "add" || action == "insert")) {
 		// 文件存在但读取失败（被占用/权限异常等）时直接放弃，绝不写盘，
 		// 否则会把整份名单覆盖成空文件，造成不可逆的数据丢失。
-		return
+		return err
 	}
 	var lines []string
 	if len(content) > 0 {
@@ -54,6 +71,9 @@ func syncBuiltinAnchorToTxt(action string, platform, roomID string, rawLine stri
 
 		isP, p, rid, _, _, curFlags := parseBuiltinLine(trimmed)
 		if p == platform && rid == roomID {
+			if action == "insert" {
+				return errAnchorExists
+			}
 			found = true
 			if action == "delete" {
 				continue
@@ -85,24 +105,27 @@ func syncBuiltinAnchorToTxt(action string, platform, roomID string, rawLine stri
 		}
 	}
 
-	if !found && action == "add" && rawLine != "" {
+	if !found {
+		if (action != "add" && action != "insert") || rawLine == "" {
+			return fmt.Errorf("名单中未找到 %s/%s", platform, roomID)
+		}
 		newLines = append(newLines, strings.TrimSpace(rawLine))
 	}
 
-	_ = writeBuiltinURLsFile([]byte(strings.Join(newLines, "\n") + "\n"))
+	return writeBuiltinURLsFile([]byte(strings.Join(newLines, "\n") + "\n"))
 }
 
 // persistBuiltinFlagsToTxt 将单主播录屏/截屏开关写回 builtin_urls.txt
-func persistBuiltinFlagsToTxt(platform, roomID string, flags BuiltinTaskFlags) {
+func persistBuiltinFlagsToTxt(platform, roomID string, flags BuiltinTaskFlags) error {
 	builtinAnchorLinesMutex.Lock()
 	defer builtinAnchorLinesMutex.Unlock()
 
 	content, err := os.ReadFile("builtin_urls.txt")
 	if err != nil {
-		return
+		return err
 	}
 	lines := strings.Split(string(content), "\n")
-	changed := false
+	found, changed := false, false
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -110,6 +133,7 @@ func persistBuiltinFlagsToTxt(platform, roomID string, flags BuiltinTaskFlags) {
 		}
 		_, p, rid, _, _, _ := parseBuiltinLine(trimmed)
 		if p == platform && rid == roomID {
+			found = true
 			updated := rebuildBuiltinLineWithFlags(trimmed, flags)
 			if updated != trimmed {
 				lines[i] = updated
@@ -117,9 +141,13 @@ func persistBuiltinFlagsToTxt(platform, roomID string, flags BuiltinTaskFlags) {
 			}
 		}
 	}
-	if changed {
-		_ = writeBuiltinURLsFile([]byte(strings.Join(lines, "\n") + "\n"))
+	if !found {
+		return fmt.Errorf("名单中未找到 %s/%s", platform, roomID)
 	}
+	if changed {
+		return writeBuiltinURLsFile([]byte(strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"))
+	}
+	return nil
 }
 
 // ==========================================

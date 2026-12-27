@@ -122,6 +122,9 @@ type ActionHandler func(ctx context.Context, call *CallContext) (*ActionResult, 
 
 // CallContext 传入每个 ActionHandler 的执行上下文。
 type CallContext struct {
+	AuditID      string
+	Undoable     bool
+	pendingUndo  *UndoSnapshot
 	Engine       *Engine
 	Caller       Caller
 	Action       string

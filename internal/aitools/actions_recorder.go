@@ -3,6 +3,7 @@ package aitools
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,17 +26,17 @@ func (e *Engine) registerRecorderActions() {
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"platform":      map[string]any{"type": "string", "description": "平台过滤：Douyin / Kuaishou / Bilibili / Twitch / Soop（支持中文）"},
-				"status":        map[string]any{"type": "string", "description": "状态过滤：live（录制中） / paused（已暂停） / monitoring（待播监控中） / error（存在报错/花屏/重连）"},
-				"keyword":       map[string]any{"type": "string", "description": "按主播名、房间号或直播标题搜索"},
-				"only_errors":   map[string]any{"type": "boolean", "description": "仅显示有报错/花屏/重连记录的主播"},
-				"highlight":     map[string]any{"type": "integer", "description": "按单主播高光三态过滤：0跟随/1强制开/2强制关"},
-				"highlight_only": map[string]any{"type": "integer", "description": "按只传高光三态过滤：0/1/2"},
-				"danmaku":       map[string]any{"type": "integer", "description": "按弹幕录制三态过滤：0/1/2"},
+				"platform":        map[string]any{"type": "string", "description": "平台过滤：Douyin / Kuaishou / Bilibili / Twitch / Soop（支持中文）"},
+				"status":          map[string]any{"type": "string", "description": "状态过滤：live（录制中） / paused（已暂停） / monitoring（待播监控中） / error（存在报错/花屏/重连）"},
+				"keyword":         map[string]any{"type": "string", "description": "按主播名、房间号或直播标题搜索"},
+				"only_errors":     map[string]any{"type": "boolean", "description": "仅显示有报错/花屏/重连记录的主播"},
+				"highlight":       map[string]any{"type": "integer", "description": "按单主播高光三态过滤：0跟随/1强制开/2强制关"},
+				"highlight_only":  map[string]any{"type": "integer", "description": "按只传高光三态过滤：0/1/2"},
+				"danmaku":         map[string]any{"type": "integer", "description": "按弹幕录制三态过滤：0/1/2"},
 				"has_title_block": map[string]any{"type": "boolean", "description": "仅看配置了单主播标题过滤词的"},
-				"compact":       map[string]any{"type": "boolean", "description": "默认 true：返回精简高密度字段；false 返回全量策略字段"},
-				"page":          map[string]any{"type": "integer", "description": "页码（从 1 开始）"},
-				"limit":         map[string]any{"type": "integer", "description": "每页条数，默认 50（上限 300）"},
+				"compact":         map[string]any{"type": "boolean", "description": "默认 true：返回精简高密度字段；false 返回全量策略字段"},
+				"page":            map[string]any{"type": "integer", "description": "页码（从 1 开始）"},
+				"limit":           map[string]any{"type": "integer", "description": "每页条数，默认 50（上限 300）"},
 			},
 		},
 		Handler: func(ctx context.Context, call *CallContext) (*ActionResult, error) {
@@ -65,7 +66,7 @@ func (e *Engine) registerRecorderActions() {
 			if in.Limit <= 0 || in.Limit > 300 {
 				in.Limit = 50
 			}
-			filtered := filterAnchors(recorder.GetBuiltinRecorderTasks(), anchorFilter{
+			filtered, filterErr := filterAnchors(recorder.GetBuiltinRecorderTasks(), anchorFilter{
 				Platform:      in.Platform,
 				Status:        in.Status,
 				Keyword:       in.Keyword,
@@ -75,6 +76,9 @@ func (e *Engine) registerRecorderActions() {
 				Danmaku:       in.Danmaku,
 				HasTitleBlock: in.HasTitleBlock,
 			})
+			if filterErr != nil {
+				return nil, filterErr
+			}
 			// 智能置顶排序：录制中 → 有错 → 监控中 → 已暂停
 			sort.Slice(filtered, func(i, j int) bool {
 				pi, pj := anchorSortPriority(filtered[i]), anchorSortPriority(filtered[j])
@@ -157,7 +161,7 @@ func (e *Engine) registerRecorderActions() {
 		Name:        "recorder_add_anchors",
 		Domain:      "recorder",
 		Title:       "添加单个或多个直播间",
-		Description: "支持抖音/快手/B站/Twitch/SOOP 链接、抖音/B站短链、分享口令、备注名（,主播:名 或 【名】）及 # 开头暂停态；可选一步同步写入单主播初始 12 项策略。",
+		Description: "支持抖音/快手/B站/Twitch/SOOP 链接、抖音/B站短链、分享口令、备注名（,主播:名 或 【名】）及 # 开头暂停态；只对新主播写入可选初始策略。重复添加保留原状态和策略，恢复须显式调用 resume。",
 		Scope:       ScopeOperate,
 		Risk:        RiskWrite,
 		InputSchema: map[string]any{
@@ -190,11 +194,13 @@ func (e *Engine) registerRecorderActions() {
 				return &ActionResult{
 					OK:      true,
 					DryRun:  true,
-					Summary: fmt.Sprintf("[预演] 将解析并尝试添加 %d 条直播间记录", len(lines)),
+					Summary: fmt.Sprintf("[预演] 将解析并尝试添加 %d 条直播间记录，重复项保持原状态和策略", len(lines)),
 					Data:    map[string]any{"count": len(lines), "has_initial_policy": in.Policy != nil},
 				}, nil
 			}
-			call.SaveUndoBuiltinURLs(fmt.Sprintf("批量添加 %d 条直播间", len(lines)))
+			if err := call.SaveUndoBuiltinURLs(fmt.Sprintf("批量添加 %d 条直播间", len(lines))); err != nil {
+				return nil, err
+			}
 			res := recorder.AddLines(NormalizePlatformName(in.Platform), lines)
 
 			policyApplied := 0
@@ -217,7 +223,7 @@ func (e *Engine) registerRecorderActions() {
 				summary += fmt.Sprintf("（已同步写入初始策略 %d 位）", policyApplied)
 			}
 			return &ActionResult{
-				OK:      res.Added > 0 || res.Errors == 0,
+				OK:      res.Errors == 0 && len(policyErrs) == 0,
 				Summary: summary,
 				Data:    map[string]any{"result": res, "policy_applied": policyApplied, "policy_errors": policyErrs},
 			}, nil
@@ -265,12 +271,17 @@ func (e *Engine) registerRecorderActions() {
 				}, nil
 			}
 			if act == "pause" || act == "resume" {
-				call.SaveUndoBuiltinURLs(fmt.Sprintf("%s 主播 %s·%s", act, t.Platform, t.AnchorName))
+				if err := call.SaveUndoBuiltinURLs(fmt.Sprintf("%s 主播 %s·%s", act, t.Platform, t.AnchorName)); err != nil {
+					return nil, err
+				}
 			}
 			out, err := recorder.ControlAnchor(recorder.AnchorControlInput{
 				Action: act, Platform: t.Platform, RoomID: t.RoomID,
 			})
 			if err != nil {
+				if errors.Is(err, recorder.ErrAnchorPersistence) {
+					return nil, errInternal(err.Error())
+				}
 				return nil, errConflict(err.Error(), "请检查该主播当前是否处于允许执行该动作的状态")
 			}
 			return &ActionResult{
@@ -312,9 +323,14 @@ func (e *Engine) registerRecorderActions() {
 					Summary: fmt.Sprintf("[预演] 将更新 %s·%s(%s) 的单主播策略", t.Platform, t.AnchorName, t.RoomID),
 				}, nil
 			}
-			call.SaveUndoBuiltinURLs(fmt.Sprintf("修改单主播策略 %s·%s", t.Platform, t.AnchorName))
+			if err := call.SaveUndoBuiltinURLs(fmt.Sprintf("修改单主播策略 %s·%s", t.Platform, t.AnchorName)); err != nil {
+				return nil, err
+			}
 			out, err := recorder.ControlAnchor(in.policyFields.toControlInput(t.Platform, t.RoomID))
 			if err != nil {
+				if errors.Is(err, recorder.ErrAnchorPersistence) {
+					return nil, errInternal(err.Error())
+				}
 				return nil, errInvalidArgs(err.Error(), "请核对参数取值范围（如画质 uhd/hd/sd、时段 HH:MM-HH:MM、三态 0/1/2）")
 			}
 			return &ActionResult{
@@ -355,7 +371,9 @@ func (e *Engine) registerRecorderActions() {
 					Summary: fmt.Sprintf("[预演] 将把 %s·%s(%s) 重命名为 %q", t.Platform, t.AnchorName, t.RoomID, in.NewName),
 				}, nil
 			}
-			call.SaveUndoBuiltinURLs(fmt.Sprintf("重命名主播 %s -> %s", t.AnchorName, in.NewName))
+			if err := call.SaveUndoBuiltinURLs(fmt.Sprintf("重命名主播 %s -> %s", t.AnchorName, in.NewName)); err != nil {
+				return nil, err
+			}
 			if err := recorder.RenameAnchor(t.Platform, t.RoomID, in.NewName); err != nil {
 				return nil, errInvalidArgs(err.Error(), "请确认 new_name 非空且 builtin_urls.txt 存在该记录")
 			}
@@ -390,7 +408,9 @@ func (e *Engine) registerRecorderActions() {
 			); !ok {
 				return blocked, nil
 			}
-			call.SaveUndoBuiltinURLs(fmt.Sprintf("删除主播 %s·%s(%s)", t.Platform, t.AnchorName, t.RoomID))
+			if err := call.SaveUndoBuiltinURLs(fmt.Sprintf("删除主播 %s·%s(%s)", t.Platform, t.AnchorName, t.RoomID)); err != nil {
+				return nil, err
+			}
 			out, err := recorder.ControlAnchor(recorder.AnchorControlInput{
 				Action: "delete", Platform: t.Platform, RoomID: t.RoomID,
 			})
@@ -451,7 +471,7 @@ func (e *Engine) registerRecorderActions() {
 			}
 
 			var matched []recorder.BuiltinTaskStatus
-			if len(in.Targets) > 0 {
+			if in.Targets != nil {
 				seen := map[string]bool{}
 				for _, raw := range in.Targets {
 					t, aerr := ResolveAnchor(raw, in.Platform, "")
@@ -468,23 +488,28 @@ func (e *Engine) registerRecorderActions() {
 				if strings.TrimSpace(in.Platform) == "" && strings.TrimSpace(in.Status) == "" && strings.TrimSpace(in.Keyword) == "" {
 					return nil, errInvalidArgs("批量操作必须至少指定 targets、platform、status 或 keyword 之一", "如要全员启停请使用 recorder_control_all")
 				}
-				matched = filterAnchors(recorder.GetBuiltinRecorderTasks(), anchorFilter{
-					Platform: in.Platform, Status: in.Status, Keyword: in.Keyword,
-				})
+				matched = recorder.GetBuiltinRecorderTasks()
+			}
+			matched, filterErr := filterAnchors(matched, anchorFilter{
+				Platform: in.Platform, Status: in.Status, Keyword: in.Keyword,
+			})
+			if filterErr != nil {
+				return nil, filterErr
 			}
 
-			if len(matched) == 0 {
+			if len(matched) == 0 && call.ConfirmToken == "" {
 				return &ActionResult{OK: true, Summary: "没有匹配到任何主播，未执行变更", Data: map[string]any{"matched": 0}}, nil
 			}
 
+			ids := sortedAnchorIDs(matched)
 			names := make([]string, 0, len(matched))
 			for _, t := range matched {
 				names = append(names, fmt.Sprintf("%s·%s(%s)", t.Platform, t.AnchorName, t.RoomID))
 			}
-			impact := map[string]any{"action": act, "count": len(matched), "anchors": names}
+			impact := map[string]any{"action": act, "count": len(matched), "anchors": names, "anchor_ids": ids}
 
 			// 批量删除或影响 ≥5 人时触发确认闸
-			if act == "delete" || len(matched) >= 5 || call.DryRun {
+			if act == "delete" || len(matched) >= 5 || call.DryRun || call.ConfirmToken != "" {
 				if blocked, ok := call.CheckDestructiveConfirm(
 					fmt.Sprintf("批量对 %d 位主播执行 %s", len(matched), act),
 					impact,
@@ -494,7 +519,9 @@ func (e *Engine) registerRecorderActions() {
 			}
 
 			if act == "pause" || act == "resume" || act == "set_flags" || act == "delete" {
-				call.SaveUndoBuiltinURLs(fmt.Sprintf("批量 %s (%d 位主播)", act, len(matched)))
+				if err := call.SaveUndoBuiltinURLs(fmt.Sprintf("批量 %s (%d 位主播)", act, len(matched))); err != nil {
+					return nil, err
+				}
 			}
 
 			succeeded := 0
@@ -546,15 +573,21 @@ func (e *Engine) registerRecorderActions() {
 			if act != "pause_all" && act != "resume_all" {
 				return nil, errInvalidArgs("action 必须为 pause_all 或 resume_all", "")
 			}
-			total := len(recorder.GetBuiltinRecorderTasks())
+			targets := recorder.GetBuiltinRecorderTasks()
+			total := len(targets)
 			if blocked, ok := call.CheckDestructiveConfirm(
 				fmt.Sprintf("对全部 %d 位主播执行 %s", total, act),
-				map[string]any{"action": act, "total_anchors": total},
+				map[string]any{"action": act, "total_anchors": total, "anchor_ids": sortedAnchorIDs(targets)},
 			); !ok {
 				return blocked, nil
 			}
-			call.SaveUndoBuiltinURLs("全员控制 " + act)
-			n, err := recorder.ControlAll(act)
+			if err := call.SaveUndoBuiltinURLs("全员控制 " + act); err != nil {
+				return nil, err
+			}
+			n, err := recorder.ControlAllTargets(act, targets)
+			if errors.Is(err, recorder.ErrAnchorSetChanged) {
+				return nil, errConflict(err.Error(), "请刷新名单后重新确认")
+			}
 			if err != nil {
 				return nil, errInternal(err.Error())
 			}
@@ -717,44 +750,44 @@ func (e *Engine) registerRecorderActions() {
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"quality":                   map[string]any{"type": "string", "enum": []string{"uhd", "hd", "sd"}},
-				"segment_time":              map[string]any{"type": "integer", "description": "自动分片时长（分钟，0=不分片）"},
-				"save_path":                 map[string]any{"type": "string", "description": "主录制落盘根目录"},
-				"save_path_fallbacks":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "备选溢出目录白名单（空数组=关闭）"},
-				"min_free_gb":               map[string]any{"type": "number", "description": "主目录剩余空间告警/切换阈值（GB）"},
-				"screenshot_interval":       map[string]any{"type": "integer", "description": "截图间隔（秒）"},
-				"watermark_enable":          map[string]any{"type": "boolean", "description": "截图水印开关"},
-				"video_watermark_enable":    map[string]any{"type": "boolean", "description": "视频烧录水印开关（注意：开启将触发重编码吃 CPU 并重开活跃录制）"},
-				"watermark_text":            map[string]any{"type": "string"},
-				"watermark_format":          map[string]any{"type": "string"},
-				"watermark_position":        map[string]any{"type": "string"},
-				"watermark_font_size":       map[string]any{"type": "integer"},
-				"watermark_font_color":      map[string]any{"type": "string"},
-				"flaw_detect_enable":        map[string]any{"type": "boolean", "description": "花屏检测开关"},
-				"flaw_detect_action":        map[string]any{"type": "string", "enum": []string{"log", "restart"}},
-				"flaw_detect_interval":      map[string]any{"type": "integer", "description": "检测间隔（秒，>=10）"},
-				"flaw_detect_ratio":         map[string]any{"type": "number", "description": "异常纯色像素占比阈值 (0,1]"},
-				"flaw_max_restarts":         map[string]any{"type": "integer", "description": "单场最多花屏重录次数"},
-				"highlight_enable":          map[string]any{"type": "boolean"},
-				"highlight_only_upload":     map[string]any{"type": "boolean"},
-				"highlight_motion_weight":   map[string]any{"type": "number"},
-				"highlight_audio_weight":    map[string]any{"type": "number"},
-				"highlight_danmaku_weight":  map[string]any{"type": "number"},
-				"highlight_threshold":       map[string]any{"type": "number"},
-				"highlight_min_duration":    map[string]any{"type": "integer"},
-				"highlight_max_duration":    map[string]any{"type": "integer"},
-				"highlight_per_clip":        map[string]any{"type": "integer"},
-				"highlight_merge_gap":       map[string]any{"type": "integer", "description": "相邻候选段合并间隔（秒，0=关闭合并）"},
-				"highlight_smooth_window":   map[string]any{"type": "integer"},
-				"highlight_exit_ratio":      map[string]any{"type": "number"},
-				"highlight_min_ac1":         map[string]any{"type": "number"},
-				"highlight_analyze_workers": map[string]any{"type": "integer", "description": "高光分析并发路数（1-4）"},
-				"highlight_claim_ttl_min":   map[string]any{"type": "integer", "description": "高光认领保留时长（分钟，10-10080）"},
+				"quality":                         map[string]any{"type": "string", "enum": []string{"uhd", "hd", "sd"}},
+				"segment_time":                    map[string]any{"type": "integer", "description": "自动分片时长（分钟，0=不分片）"},
+				"save_path":                       map[string]any{"type": "string", "description": "主录制落盘根目录"},
+				"save_path_fallbacks":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "备选溢出目录白名单（空数组=关闭）"},
+				"min_free_gb":                     map[string]any{"type": "number", "description": "主目录剩余空间告警/切换阈值（GB）"},
+				"screenshot_interval":             map[string]any{"type": "integer", "description": "截图间隔（秒）"},
+				"watermark_enable":                map[string]any{"type": "boolean", "description": "截图水印开关"},
+				"video_watermark_enable":          map[string]any{"type": "boolean", "description": "视频烧录水印开关（注意：开启将触发重编码吃 CPU 并重开活跃录制）"},
+				"watermark_text":                  map[string]any{"type": "string"},
+				"watermark_format":                map[string]any{"type": "string"},
+				"watermark_position":              map[string]any{"type": "string"},
+				"watermark_font_size":             map[string]any{"type": "integer"},
+				"watermark_font_color":            map[string]any{"type": "string"},
+				"flaw_detect_enable":              map[string]any{"type": "boolean", "description": "花屏检测开关"},
+				"flaw_detect_action":              map[string]any{"type": "string", "enum": []string{"log", "restart"}},
+				"flaw_detect_interval":            map[string]any{"type": "integer", "description": "检测间隔（秒，>=10）"},
+				"flaw_detect_ratio":               map[string]any{"type": "number", "description": "异常纯色像素占比阈值 (0,1]"},
+				"flaw_max_restarts":               map[string]any{"type": "integer", "description": "单场最多花屏重录次数"},
+				"highlight_enable":                map[string]any{"type": "boolean"},
+				"highlight_only_upload":           map[string]any{"type": "boolean"},
+				"highlight_motion_weight":         map[string]any{"type": "number"},
+				"highlight_audio_weight":          map[string]any{"type": "number"},
+				"highlight_danmaku_weight":        map[string]any{"type": "number"},
+				"highlight_threshold":             map[string]any{"type": "number"},
+				"highlight_min_duration":          map[string]any{"type": "integer"},
+				"highlight_max_duration":          map[string]any{"type": "integer"},
+				"highlight_per_clip":              map[string]any{"type": "integer"},
+				"highlight_merge_gap":             map[string]any{"type": "integer", "description": "相邻候选段合并间隔（秒，0=关闭合并）"},
+				"highlight_smooth_window":         map[string]any{"type": "integer"},
+				"highlight_exit_ratio":            map[string]any{"type": "number"},
+				"highlight_min_ac1":               map[string]any{"type": "number"},
+				"highlight_analyze_workers":       map[string]any{"type": "integer", "description": "高光分析并发路数（1-4）"},
+				"highlight_claim_ttl_min":         map[string]any{"type": "integer", "description": "高光认领保留时长（分钟，10-10080）"},
 				"highlight_source_retention_days": map[string]any{"type": "integer", "description": "异常源片兜底保留天数（0=关闭）"},
-				"overseas_proxy":            map[string]any{"type": "string", "description": "海外平台代理 URL（空串=清空）"},
-				"title_block_keywords":      map[string]any{"type": "string", "description": "全局标题黑名单关键词"},
-				"danmaku_enable":            map[string]any{"type": "boolean"},
-				"danmaku_upload":            map[string]any{"type": "boolean"},
+				"overseas_proxy":                  map[string]any{"type": "string", "description": "海外平台代理 URL（空串=清空）"},
+				"title_block_keywords":            map[string]any{"type": "string", "description": "全局标题黑名单关键词"},
+				"danmaku_enable":                  map[string]any{"type": "boolean"},
+				"danmaku_upload":                  map[string]any{"type": "boolean"},
 			},
 		},
 		Handler: func(ctx context.Context, call *CallContext) (*ActionResult, error) {
@@ -992,17 +1025,23 @@ func (e *Engine) registerRecorderActions() {
 			}
 
 			// 切换视频烧录水印会重开全部活跃录制并触发 FFmpeg 重编码，强制触发确认闸提醒
-			if wmSwitching || call.DryRun {
+			if wmSwitching || call.DryRun || call.ConfirmToken != "" {
 				warn := "修改内置引擎配置：" + strings.Join(changes, ", ")
 				if wmSwitching {
 					warn += "（⚠️ 切换视频烧录水印会立即重开所有活跃录制会话，开启后会由直通转为 FFmpeg 重编码，显著增加 CPU 占用）"
 				}
-				if blocked, ok := call.CheckDestructiveConfirm(warn, map[string]any{"changes": changes, "will_restart_recordings": wmSwitching}); !ok {
+				impact := map[string]any{"changes": changes, "will_restart_recordings": wmSwitching}
+				if wmSwitching {
+					impact["anchor_ids"] = sortedAnchorIDs(recorder.GetBuiltinRecorderTasks())
+				}
+				if blocked, ok := call.CheckDestructiveConfirm(warn, impact); !ok {
 					return blocked, nil
 				}
 			}
 
-			call.SaveUndoConfig("修改内置引擎配置：" + strings.Join(changes, ", "))
+			if err := call.SaveUndoConfig("修改内置引擎配置：" + strings.Join(changes, ", ")); err != nil {
+				return nil, err
+			}
 			changes = changes[:0]
 			restarted, err := recorder.PatchBuiltinSettings(mutate)
 			if err != nil {
@@ -1057,8 +1096,8 @@ func (e *Engine) registerRecorderActions() {
 		},
 		Handler: func(ctx context.Context, call *CallContext) (*ActionResult, error) {
 			var in struct {
-				Platform string `json:"platform"`
-				Cookie   string `json:"cookie"`
+				Platform string  `json:"platform"`
+				Cookie   *string `json:"cookie"`
 			}
 			if err := call.DecodeArgs(&in); err != nil {
 				return nil, err
@@ -1066,15 +1105,23 @@ func (e *Engine) registerRecorderActions() {
 			if strings.TrimSpace(in.Platform) == "" {
 				return nil, errInvalidArgs("platform 不能为空", "可用: douyin / kuaishou / soop / bilibili / twitch")
 			}
-			if call.DryRun {
-				return &ActionResult{OK: true, DryRun: true, Summary: fmt.Sprintf("[预演] 将更新平台 %s 的 Cookie（长度 %d）", in.Platform, len(in.Cookie))}, nil
+			if in.Cookie == nil || (*in.Cookie != "" && strings.TrimSpace(*in.Cookie) == "") {
+				return nil, errInvalidArgs("cookie 必须为有效字符串", "如需清空请显式传入空字符串")
 			}
-			call.SaveUndoConfig("更新平台 Cookie: " + in.Platform)
-			if err := recorder.SetPlatformCookie(in.Platform, in.Cookie); err != nil {
+			if call.DryRun {
+				if *in.Cookie == "" {
+					return &ActionResult{OK: true, DryRun: true, Summary: fmt.Sprintf("[预演] 将清空平台 %s 的 Cookie", in.Platform)}, nil
+				}
+				return &ActionResult{OK: true, DryRun: true, Summary: fmt.Sprintf("[预演] 将更新平台 %s 的 Cookie（长度 %d）", in.Platform, len(*in.Cookie))}, nil
+			}
+			if err := call.SaveUndoConfig("更新平台 Cookie: " + in.Platform); err != nil {
+				return nil, err
+			}
+			if err := recorder.SetPlatformCookie(in.Platform, *in.Cookie); err != nil {
 				return nil, errInvalidArgs(err.Error(), "")
 			}
 			actionDesc := "已更新"
-			if strings.TrimSpace(in.Cookie) == "" {
+			if *in.Cookie == "" {
 				actionDesc = "已清空"
 			}
 			return &ActionResult{
@@ -1198,32 +1245,48 @@ type anchorFilter struct {
 	HasTitleBlock bool
 }
 
-func filterAnchors(all []recorder.BuiltinTaskStatus, f anchorFilter) []recorder.BuiltinTaskStatus {
+// sortedAnchorIDs 对预览、确认、执行使用同一份排序后的房间快照。
+func sortedAnchorIDs(tasks []recorder.BuiltinTaskStatus) []string {
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].Platform != tasks[j].Platform {
+			return tasks[i].Platform < tasks[j].Platform
+		}
+		return tasks[i].RoomID < tasks[j].RoomID
+	})
+	ids := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		ids = append(ids, t.Platform+"_"+t.RoomID)
+	}
+	return ids
+}
+
+func filterAnchors(all []recorder.BuiltinTaskStatus, f anchorFilter) ([]recorder.BuiltinTaskStatus, *ActionError) {
 	normPlat := NormalizePlatformName(f.Platform)
 	st := strings.ToLower(strings.TrimSpace(f.Status))
+	var matchStatus func(recorder.BuiltinTaskStatus) bool
+	switch st {
+	case "":
+	case "live", "recording", "录制中":
+		matchStatus = func(t recorder.BuiltinTaskStatus) bool { return recorder.IsLiveStatus(t.Status) }
+	case "paused", "已暂停":
+		matchStatus = func(t recorder.BuiltinTaskStatus) bool { return t.IsPaused }
+	case "monitoring", "idle", "待播", "监控中":
+		matchStatus = func(t recorder.BuiltinTaskStatus) bool { return !t.IsPaused && !recorder.IsLiveStatus(t.Status) }
+	case "error", "异常":
+		matchStatus = func(t recorder.BuiltinTaskStatus) bool {
+			return t.LastError != "" || t.FlawCount > 0 || t.ReconnectCount > 0
+		}
+	default:
+		return nil, errInvalidArgs("未知的主播状态 "+f.Status, "可用状态：live / paused / monitoring / error")
+	}
 	kw := strings.ToLower(strings.TrimSpace(f.Keyword))
 	out := make([]recorder.BuiltinTaskStatus, 0, len(all))
 	for _, t := range all {
 		if normPlat != "" && !strings.EqualFold(t.Platform, normPlat) {
 			continue
 		}
-		switch st {
-		case "live", "recording", "录制中":
-			if !recorder.IsLiveStatus(t.Status) {
-				continue
-			}
-		case "paused", "已暂停":
-			if !t.IsPaused {
-				continue
-			}
-		case "monitoring", "idle", "待播", "监控中":
-			if t.IsPaused || recorder.IsLiveStatus(t.Status) {
-				continue
-			}
-		case "error", "异常":
-			if t.LastError == "" && t.FlawCount == 0 && t.ReconnectCount == 0 {
-				continue
-			}
+		if matchStatus != nil && !matchStatus(t) {
+			continue
 		}
 		if f.OnlyErrors && t.LastError == "" && t.FlawCount == 0 && t.ReconnectCount == 0 {
 			continue
@@ -1248,7 +1311,7 @@ func filterAnchors(all []recorder.BuiltinTaskStatus, f anchorFilter) []recorder.
 		}
 		out = append(out, t)
 	}
-	return out
+	return out, nil
 }
 
 func anchorSortPriority(t recorder.BuiltinTaskStatus) int {

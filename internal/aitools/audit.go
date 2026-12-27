@@ -1,13 +1,16 @@
 package aitools
 
 import (
-	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,20 +46,26 @@ type AuditEntry struct {
 
 // UndoSnapshot 写前自动保存的轻量配置/名单快照，支持一键撤销。
 type UndoSnapshot struct {
-	AuditID     string         `json:"audit_id"`
-	Time        string         `json:"time"`
-	Action      string         `json:"action"`
-	Summary     string         `json:"summary"`
-	Kind        string         `json:"kind"` // "config" | "builtin_urls" | "ext_streamers"
-	ConfigState *config.Config `json:"config_state,omitempty"`
-	TextState   string         `json:"text_state,omitempty"`
+	AuditID     string               `json:"audit_id"`
+	Time        string               `json:"time"`
+	Action      string               `json:"action"`
+	Summary     string               `json:"summary"`
+	Kind        string               `json:"kind"`                   // "config" | "builtin_urls" | "ext_streamers"
+	ConfigState *config.Config       `json:"config_state,omitempty"` // 仅兼容旧快照，缺少写后版本时不执行整包覆盖
+	Fields      map[string]undoField `json:"fields,omitempty"`
+	AfterDigest string               `json:"after_digest,omitempty"`
+	Pending     bool                 `json:"pending,omitempty"`
+	Path        string               `json:"path,omitempty"`
+	TextState   string               `json:"text_state,omitempty"`
 }
 
 // AuditStore 管理审计日志落盘查询与写前快照撤销。
 type AuditStore struct {
-	dataDirFn func() string
-	auditMu   sync.Mutex
-	undoMu    sync.Mutex
+	dataDirFn     func() string
+	auditMu       sync.Mutex
+	retentionDays func() int
+	lastSweep     string
+	undoMu        sync.Mutex
 }
 
 // NewAuditStore 创建审计与撤销管理器。
@@ -79,173 +88,182 @@ func NewAuditID() string {
 	return fmt.Sprintf("aud_%s_%s", time.Now().Format("20060102_150405"), hex.EncodeToString(b))
 }
 
-// Append 追加一条审计日志（JSONL 格式，超体积自动滚动备份）。
-func (s *AuditStore) Append(entry AuditEntry) {
+// SetRetentionDays 在每次访问时取当前配置，修改后无需重启。
+func (s *AuditStore) SetRetentionDays(days func() int) {
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
+	s.retentionDays = days
+	s.lastSweep = ""
+}
 
-	p := s.auditPath()
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	if fi, err := os.Stat(p); err == nil && fi.Size() >= maxAuditFileSize {
-		_ = os.Rename(p, p+".1")
+const archiveStamp = "20060102T150405.000000000"
+
+// auditFiles 按新到旧枚举，只匹配本程序的归档与历史 .1 归档。
+func auditFiles(p string) ([]string, error) {
+	dir := filepath.Dir(p)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
-	raw, err := json.Marshal(entry)
+	files := []string{p}
+	prefix := filepath.Base(p) + "."
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		suffix := strings.TrimPrefix(entry.Name(), prefix)
+		if _, err := time.Parse(archiveStamp, suffix); suffix != "1" && err != nil {
+			continue
+		}
+		files = append(files, filepath.Join(dir, entry.Name()))
+	}
+	slices.Reverse(files[1:])
+	return files, nil
+}
+
+// 按本地自然日保留今天及最近 N-1 天。每天首次访问、热更新天数时物理清理。
+func (s *AuditStore) sweepLocked(p string) (time.Time, error) {
+	days := 30
+	if s.retentionDays != nil {
+		if n := s.retentionDays(); n > 0 {
+			days = n
+		}
+	}
+	now := time.Now()
+	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, 1-days)
+	stamp := p + "|" + cutoff.Format(time.DateOnly)
+	if stamp == s.lastSweep {
+		return cutoff, nil
+	}
+	files, err := auditFiles(p)
 	if err != nil {
-		return
+		return cutoff, err
+	}
+	for _, file := range files {
+		if err := pruneAuditFile(file, cutoff); err != nil {
+			return cutoff, err
+		}
+	}
+	s.lastSweep = stamp
+	return cutoff, nil
+}
+
+func pruneAuditFile(p string, cutoff time.Time) error {
+	raw, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var kept bytes.Buffer
+	expired := false
+	for line := range bytes.Lines(raw) {
+		var stamp struct{ Time string }
+		if json.Unmarshal(line, &stamp) == nil {
+			if t, err := time.Parse(time.RFC3339, stamp.Time); err == nil && t.Before(cutoff) {
+				expired = true
+				continue
+			}
+		}
+		kept.Write(line)
+	}
+	if !expired {
+		return nil
+	}
+	if len(bytes.TrimSpace(kept.Bytes())) == 0 {
+		return os.Remove(p)
+	}
+	return fsutil.AtomicWrite(p, kept.Bytes(), 0o600)
+}
+
+// Append 追加审计日志，单个文件轮换后保留独立归档，避免覆盖保留期内的旧记录。
+func (s *AuditStore) Append(entry AuditEntry) error {
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	p := s.auditPath()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	cutoff, err := s.sweepLocked(p)
+	if err != nil {
+		log.Printf("[AI] 审计过期清理失败: %v", err)
+	}
+	if entry.Time == "" {
+		entry.Time = time.Now().Format(time.RFC3339)
+	}
+	if t, err := time.Parse(time.RFC3339, entry.Time); err == nil && t.Before(cutoff) {
+		return nil
+	}
+	if fi, err := os.Stat(p); err == nil && fi.Size() >= maxAuditFileSize {
+		if err := os.Rename(p, p+"."+time.Now().UTC().Format(archiveStamp)); err != nil {
+			return err
+		}
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return
+		return err
 	}
-	defer f.Close()
-	_, _ = f.Write(append(raw, '\n'))
+	if err := json.NewEncoder(f).Encode(entry); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
-// List 查询最近审计记录（按时间倒序）。
+// List 按写入顺序倒序跨归档查询，只保留本页命中项。
 func (s *AuditStore) List(limit int, actionFilter, keyFilter string, onlyErrors bool) []AuditEntry {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
 	p := s.auditPath()
-	s.auditMu.Unlock()
-
-	f, err := os.Open(p)
+	cutoff, err := s.sweepLocked(p)
 	if err != nil {
+		log.Printf("[AI] 审计过期清理失败: %v", err)
+	}
+	files, err := auditFiles(p)
+	if err != nil {
+		log.Printf("[AI] 审计目录读取失败: %v", err)
 		return []AuditEntry{}
 	}
-	defer f.Close()
-
-	var all []AuditEntry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 1<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	out := make([]AuditEntry, 0, limit)
+	actionFilter = strings.ToLower(actionFilter)
+	keyFilter = strings.ToLower(keyFilter)
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("[AI] 审计读取失败: %v", err)
+			}
 			continue
 		}
-		var e AuditEntry
-		if json.Unmarshal([]byte(line), &e) != nil {
-			continue
-		}
-		if actionFilter != "" && !strings.Contains(strings.ToLower(e.Action), strings.ToLower(actionFilter)) {
-			continue
-		}
-		if keyFilter != "" && !strings.Contains(strings.ToLower(e.KeyName+" "+e.KeyID), strings.ToLower(keyFilter)) {
-			continue
-		}
-		if onlyErrors && e.OK {
-			continue
-		}
-		all = append(all, e)
-	}
-	// 倒序取最新 limit 条
-	out := make([]AuditEntry, 0, min(limit, len(all)))
-	for i := len(all) - 1; i >= 0 && len(out) < limit; i-- {
-		out = append(out, all[i])
-	}
-	return out
-}
-
-// PushUndo 记录一条写前快照，最多保留最近 maxUndoSnapshots 条。
-func (s *AuditStore) PushUndo(snap UndoSnapshot) {
-	s.undoMu.Lock()
-	defer s.undoMu.Unlock()
-
-	list := s.loadUndosLocked()
-	list = append(list, snap)
-	if len(list) > maxUndoSnapshots {
-		list = list[len(list)-maxUndoSnapshots:]
-	}
-	s.saveUndosLocked(list)
-}
-
-// PeekUndo 获取最新（或指定 audit_id）的可撤销快照，不移除。
-func (s *AuditStore) PeekUndo(auditID string) (*UndoSnapshot, error) {
-	s.undoMu.Lock()
-	defer s.undoMu.Unlock()
-	list := s.loadUndosLocked()
-	if len(list) == 0 {
-		return nil, fmt.Errorf("当前没有可撤销的 AI 写操作快照")
-	}
-	if strings.TrimSpace(auditID) == "" {
-		cp := list[len(list)-1]
-		return &cp, nil
-	}
-	for i := len(list) - 1; i >= 0; i-- {
-		if list[i].AuditID == auditID {
-			cp := list[i]
-			return &cp, nil
-		}
-	}
-	return nil, fmt.Errorf("未找到审计流水 %q 对应的可撤销快照", auditID)
-}
-
-// PopUndo 消费并移除指定快照（防止重复撤销）。
-func (s *AuditStore) PopUndo(auditID string) (*UndoSnapshot, error) {
-	s.undoMu.Lock()
-	defer s.undoMu.Unlock()
-	list := s.loadUndosLocked()
-	if len(list) == 0 {
-		return nil, fmt.Errorf("当前没有可撤销的 AI 写操作快照")
-	}
-	idx := len(list) - 1
-	if strings.TrimSpace(auditID) != "" {
-		idx = -1
-		for i := len(list) - 1; i >= 0; i-- {
-			if list[i].AuditID == auditID {
-				idx = i
-				break
+		for len(raw) > 0 {
+			raw = bytes.TrimRight(raw, "\r\n")
+			i := bytes.LastIndexByte(raw, '\n') + 1
+			line := raw[i:]
+			raw = raw[:i]
+			var e AuditEntry
+			if json.Unmarshal(line, &e) != nil || onlyErrors && e.OK {
+				continue
+			}
+			if t, err := time.Parse(time.RFC3339, e.Time); err == nil && t.Before(cutoff) {
+				continue
+			}
+			if actionFilter != "" && !strings.Contains(strings.ToLower(e.Action), actionFilter) {
+				continue
+			}
+			if keyFilter != "" && !strings.Contains(strings.ToLower(e.KeyName+" "+e.KeyID), keyFilter) {
+				continue
+			}
+			out = append(out, e)
+			if len(out) == limit {
+				return out
 			}
 		}
-		if idx == -1 {
-			return nil, fmt.Errorf("未找到审计流水 %q 对应的可撤销快照", auditID)
-		}
-	}
-	chosen := list[idx]
-	list = append(list[:idx], list[idx+1:]...)
-	s.saveUndosLocked(list)
-	return &chosen, nil
-}
-
-// ListUndos 返回当前所有可撤销快照摘要（倒序）。
-func (s *AuditStore) ListUndos() []map[string]any {
-	s.undoMu.Lock()
-	defer s.undoMu.Unlock()
-	list := s.loadUndosLocked()
-	out := make([]map[string]any, 0, len(list))
-	for i := len(list) - 1; i >= 0; i-- {
-		out = append(out, map[string]any{
-			"audit_id": list[i].AuditID,
-			"time":     list[i].Time,
-			"action":   list[i].Action,
-			"kind":     list[i].Kind,
-			"summary":  list[i].Summary,
-		})
 	}
 	return out
-}
-
-func (s *AuditStore) loadUndosLocked() []UndoSnapshot {
-	b, err := os.ReadFile(s.undoPath())
-	if err != nil || len(b) == 0 {
-		return nil
-	}
-	var list []UndoSnapshot
-	if json.Unmarshal(b, &list) != nil {
-		return nil
-	}
-	return list
-}
-
-func (s *AuditStore) saveUndosLocked(list []UndoSnapshot) {
-	p := s.undoPath()
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	b, err := json.MarshalIndent(list, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = fsutil.AtomicWrite(p, b, 0o600)
 }
 
 // sanitizeArgsForAudit 脱敏入参摘要，确保密码/Cookie/Token 不落进审计日志。

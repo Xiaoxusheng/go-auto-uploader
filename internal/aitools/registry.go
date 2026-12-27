@@ -1,22 +1,25 @@
 package aitools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"upload/internal/app"
 	"upload/internal/config"
-	"upload/internal/recorder"
 )
 
 // Engine 统一管理全部 AI Action 注册、权限校验、确认闸、审计与 OpenAPI 导出。
 type Engine struct {
+	writeMu sync.Mutex // 串行化写操作的快照、执行和提交。
 	store   *config.Store
 	deps    Deps
 	keys    *KeyManager
@@ -41,6 +44,7 @@ func NewEngine(store *config.Store, deps Deps) *Engine {
 		}),
 		actions: make(map[string]*ActionSpec, 48),
 	}
+	e.audit.SetRetentionDays(func() int { return store.Get().AI.AuditRetentionDays })
 	e.registerSystemActions()
 	e.registerUploadActions()
 	e.registerRecorderActions()
@@ -80,7 +84,7 @@ func (e *Engine) register(spec ActionSpec) {
 				"description": "可选：设为 true 时仅预演影响范围而不实际落盘/执行",
 			}
 		}
-		if spec.Risk == RiskDestructive || spec.Name == "recorder_batch_anchors" || spec.Name == "recorder_patch_config" {
+		if spec.Risk == RiskDestructive || spec.Name == "recorder_batch_anchors" || spec.Name == "recorder_patch_config" || spec.Name == "external_streamers_manage" || spec.Name == "config_patch_global" {
 			if _, ok := props["confirm_token"]; !ok {
 				props["confirm_token"] = map[string]any{
 					"type":        "string",
@@ -158,10 +162,23 @@ func (e *Engine) Invoke(ctx context.Context, caller Caller, actionName string, r
 	}
 
 	// 从 rawArgs 顶层提取并剥离通用控制字段 dry_run / confirm_token，保证参数哈希稳定
-	cleanArgs, dryRun, confirmTok := extractControlFields(rawArgs, opts)
+	cleanArgs, dryRun, confirmTok, parseErr := extractControlFields(rawArgs, opts)
+	if parseErr != nil {
+		res := &ActionResult{Action: actionName, AuditID: auditID, ErrorCode: "INVALID_ARGS", Message: parseErr.Error()}
+		e.recordAudit(auditID, started, caller, actionName, dryRun, nil, res, false)
+		return res, http.StatusBadRequest
+	}
+	if spec.Risk != RiskRead && !dryRun && spec.OptionalFeature != "bpublish" {
+		e.writeMu.Lock()
+		defer e.writeMu.Unlock()
+		if ctx.Err() != nil {
+			return &ActionResult{Action: actionName, AuditID: auditID, ErrorCode: "CANCELED", Message: "请求已取消，未执行操作"}, http.StatusRequestTimeout
+		}
+	}
 
 	call := &CallContext{
 		Engine:       e,
+		AuditID:      auditID,
 		Caller:       caller,
 		Action:       actionName,
 		RawArgs:      cleanArgs,
@@ -170,6 +187,11 @@ func (e *Engine) Invoke(ctx context.Context, caller Caller, actionName string, r
 	}
 
 	res, err := spec.Handler(ctx, call)
+	if call.pendingUndo != nil {
+		if saveErr := call.FinishUndo(err == nil && (res == nil || res.OK)); saveErr != nil {
+			err = errInternal("撤销快照提交失败，请核对当前状态再操作: " + saveErr.Error())
+		}
+	}
 	if err != nil {
 		var ae *ActionError
 		if errors.As(err, &ae) {
@@ -212,7 +234,7 @@ func (e *Engine) Invoke(ctx context.Context, caller Caller, actionName string, r
 		res.DryRun = true
 	}
 
-	e.recordAudit(auditID, started, caller, actionName, dryRun, cleanArgs, res, false)
+	e.recordAudit(auditID, started, caller, actionName, dryRun, cleanArgs, res, call.Undoable)
 	if !res.OK {
 		if res.ErrorCode == "CONFIRMATION_REQUIRED" {
 			return res, http.StatusConflict
@@ -225,6 +247,11 @@ func (e *Engine) Invoke(ctx context.Context, caller Caller, actionName string, r
 // CheckDestructiveConfirm 对高危操作执行两阶段口头确认检查。
 // 返回 (nil, true) 表示可以继续真正执行；返回 (*ActionResult, false) 表示需要中断并向 AI 返回确认码或预演结果。
 func (c *CallContext) CheckDestructiveConfirm(summary string, impact any) (*ActionResult, bool) {
+	return c.confirmTargets(summary, impact, impact)
+}
+
+// 同时绑定用户输入与解析后的目标。对外只展示摘要时，仍要校验完整清单。
+func (c *CallContext) confirmTargets(summary string, impact, targets any) (*ActionResult, bool) {
 	if c.DryRun {
 		return &ActionResult{
 			OK:      true,
@@ -237,7 +264,10 @@ func (c *CallContext) CheckDestructiveConfirm(summary string, impact any) (*Acti
 	if !c.Caller.RequireConfirmForDestructive {
 		return nil, true
 	}
-	canonical := canonicalJSON(c.RawArgs)
+	canonical, err := json.Marshal([]any{json.RawMessage(canonicalJSON(c.RawArgs)), targets})
+	if err != nil {
+		return &ActionResult{ErrorCode: "INTERNAL_ERROR", Message: "无法校验操作目标，已停止执行"}, false
+	}
 	argsHash := hashNormalizedArgs(c.Action, canonical)
 	if c.ConfirmToken != "" {
 		if err := c.Engine.confirm.Consume(c.ConfirmToken, c.Caller.KeyID, c.Action, argsHash); err != nil {
@@ -273,56 +303,8 @@ func (c *CallContext) CheckDestructiveConfirm(summary string, impact any) (*Acti
 	}, false
 }
 
-// SaveUndoConfig 在修改 config.json 前自动保存配置快照。
-func (c *CallContext) SaveUndoConfig(summary string) {
-	snapCfg := c.Engine.store.Get()
-	c.Engine.audit.PushUndo(UndoSnapshot{
-		AuditID:     NewAuditID(),
-		Time:        time.Now().Format(time.RFC3339),
-		Action:      c.Action,
-		Summary:     summary,
-		Kind:        "config",
-		ConfigState: &snapCfg,
-	})
-}
-
-// SaveUndoBuiltinURLs 在修改 builtin_urls.txt 前自动保存名单快照。
-func (c *CallContext) SaveUndoBuiltinURLs(summary string) {
-	raw, err := recorder.ExportAnchorLines()
-	if err != nil {
-		return
-	}
-	c.Engine.audit.PushUndo(UndoSnapshot{
-		AuditID:   NewAuditID(),
-		Time:      time.Now().Format(time.RFC3339),
-		Action:    c.Action,
-		Summary:   summary,
-		Kind:      "builtin_urls",
-		TextState: raw,
-	})
-}
-
-// SaveUndoExtStreamers 在修改外置名单前自动保存快照。
-func (c *CallContext) SaveUndoExtStreamers(summary string) {
-	if c.Engine.deps.ReadExtRawFile == nil {
-		return
-	}
-	raw, err := c.Engine.deps.ReadExtRawFile()
-	if err != nil {
-		return
-	}
-	c.Engine.audit.PushUndo(UndoSnapshot{
-		AuditID:   NewAuditID(),
-		Time:      time.Now().Format(time.RFC3339),
-		Action:    c.Action,
-		Summary:   summary,
-		Kind:      "ext_streamers",
-		TextState: raw,
-	})
-}
-
 func (e *Engine) recordAudit(auditID string, started time.Time, caller Caller, action string, dryRun bool, rawArgs json.RawMessage, res *ActionResult, undoable bool) {
-	e.audit.Append(AuditEntry{
+	if err := e.audit.Append(AuditEntry{
 		ID:         auditID,
 		Time:       started.Format(time.RFC3339),
 		Source:     caller.Source,
@@ -337,7 +319,9 @@ func (e *Engine) recordAudit(auditID string, started time.Time, caller Caller, a
 		ArgsBrief:  sanitizeArgsForAudit(rawArgs),
 		DurationMs: time.Since(started).Milliseconds(),
 		Undoable:   undoable,
-	})
+	}); err != nil {
+		log.Printf("[AI] 审计写入失败 (%s): %v", auditID, err)
+	}
 }
 
 func firstNonEmpty(a, b string) string {
@@ -347,31 +331,66 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
-func extractControlFields(raw json.RawMessage, opts InvokeOptions) (json.RawMessage, bool, string) {
+func extractControlFields(raw json.RawMessage, opts InvokeOptions) (json.RawMessage, bool, string, error) {
 	dryRun := opts.DryRun
 	confirmTok := strings.TrimSpace(opts.ConfirmToken)
+	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || string(raw) == "null" {
-		return json.RawMessage("{}"), dryRun, confirmTok
+		return json.RawMessage("{}"), dryRun, confirmTok, nil
 	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
-		return raw, dryRun, confirmTok
+	// 使用 RawMessage 保留大整数的精度，拒绝歧义字段，避免预演被静默降级为真实执行。
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	first, err := dec.Token()
+	if err != nil || first != json.Delim('{') || !json.Valid(raw) {
+		return nil, dryRun, "", fmt.Errorf("动作参数必须是 JSON 对象")
 	}
-	if v, ok := m["dry_run"].(bool); ok && v {
-		dryRun = true
+	m := map[string]json.RawMessage{}
+	for dec.More() {
+		token, err := dec.Token()
+		k, ok := token.(string)
+		if !ok || err != nil {
+			return nil, dryRun, "", fmt.Errorf("动作参数名称无效")
+		}
+		if _, dup := m[k]; dup {
+			return nil, dryRun, "", fmt.Errorf("动作参数字段重复")
+		}
+		if (strings.EqualFold(k, "dry_run") || strings.EqualFold(k, "dryRun")) && k != "dry_run" {
+			return nil, dryRun, "", fmt.Errorf("预演字段请使用 dry_run")
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, dryRun, "", fmt.Errorf("动作参数值无效")
+		}
+		m[k] = v
 	}
-	if v, ok := m["confirm_token"].(string); ok && strings.TrimSpace(v) != "" && confirmTok == "" {
-		confirmTok = strings.TrimSpace(v)
+	if v, ok := m["dry_run"]; ok {
+		if string(v) != "true" && string(v) != "false" {
+			return nil, dryRun, "", fmt.Errorf("dry_run 必须是布尔值")
+		}
+		dryRun = dryRun || string(v) == "true"
+	}
+	if v, ok := m["confirm_token"]; ok {
+		var tok string
+		if string(v) == "null" || json.Unmarshal(v, &tok) != nil {
+			return nil, dryRun, "", fmt.Errorf("confirm_token 必须是字符串")
+		}
+		tok = strings.TrimSpace(tok)
+		if confirmTok != "" && confirmTok != tok {
+			return nil, dryRun, "", fmt.Errorf("确认码不一致")
+		}
+		confirmTok = tok
 	}
 	delete(m, "dry_run")
 	delete(m, "confirm_token")
-	b, _ := json.Marshal(m)
-	return b, dryRun, confirmTok
+	b, err := json.Marshal(m)
+	return b, dryRun, confirmTok, err
 }
 
 func canonicalJSON(raw json.RawMessage) []byte {
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
 		return raw
 	}
 	b, err := json.Marshal(v)

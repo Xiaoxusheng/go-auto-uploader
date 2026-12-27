@@ -511,7 +511,6 @@ func (s *Server) buildStatusData() map[string]interface{} {
 	activeWorkers := atomic.LoadInt64(&app.ActiveWorker)
 	var poolWorkers int32
 	if app.UploadPool != nil {
-		activeWorkers = app.UploadPool.Active()
 		poolWorkers = app.UploadPool.Workers()
 	}
 	return map[string]interface{}{
@@ -524,29 +523,9 @@ func (s *Server) buildStatusData() map[string]interface{} {
 	}
 }
 
-func buildQueueData() map[string]interface{} {
-	return map[string]interface{}{
-		"waiting":   atomic.LoadInt64(&app.QueueCount),
-		"uploading": atomic.LoadInt64(&app.QueueUploadingCount),
-		"success":   atomic.LoadInt64(&app.QueueSuccessCount),
-		"failed":    atomic.LoadInt64(&app.QueueFailCount),
-		"retrying":  atomic.LoadInt64(&app.QueueRetryingCount),
-	}
-}
+func buildQueueData() map[string]interface{} { return app.UploadQueueCounts() }
 
-func restoreQueueCounts() {
-	waiting := app.TaskQueue.Pending()
-	var uploading, success, failed, retrying int64
-	app.QueueUploading.Range(func(_, _ interface{}) bool { uploading++; return true })
-	app.QueueSuccess.Range(func(_, _ interface{}) bool { success++; return true })
-	app.QueueFail.Range(func(_, _ interface{}) bool { failed++; return true })
-	app.QueueRetrying.Range(func(_, _ interface{}) bool { retrying++; return true })
-	atomic.StoreInt64(&app.QueueCount, waiting)
-	atomic.StoreInt64(&app.QueueUploadingCount, uploading)
-	atomic.StoreInt64(&app.QueueSuccessCount, success)
-	atomic.StoreInt64(&app.QueueFailCount, failed)
-	atomic.StoreInt64(&app.QueueRetryingCount, retrying)
-}
+func restoreQueueCounts() { app.RestoreQueueCounts() }
 
 // ParseEncryptedRequest 解析加密请求（供 main hooks 包装）。
 func (s *Server) ParseEncryptedRequest(r *http.Request, target interface{}) error {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -190,7 +189,7 @@ func (e *Engine) registerSystemActions() {
 		Name:        "upload_service_control",
 		Domain:      "system",
 		Title:       "上传与扫描总控",
-		Description: "控制上传扫描引擎总开关：start（启动并扫描）、pause（暂停扫描）、stop（停止并取消在途上传）、rescan（立即重扫）、relogin（刷新 OpenList 登录授权）。",
+		Description: "控制上传扫描引擎总开关：start（启动并扫描）、pause（暂停新任务，保留在途上传）、stop（停止并取消在途上传）、rescan（立即重扫）、relogin（刷新 OpenList 登录授权）。",
 		Scope:       ScopeOperate,
 		Risk:        RiskWrite,
 		InputSchema: map[string]any{
@@ -219,16 +218,16 @@ func (e *Engine) registerSystemActions() {
 			case "start":
 				app.SetRunning(true)
 				app.SetStartTime(time.Now())
-				app.TriggerScan("ai-start")
+				app.TriggerScan("start")
 				return &ActionResult{OK: true, Summary: "已启动上传扫描服务并触发立即扫描"}, nil
 			case "pause":
-				app.SetRunning(false)
+				app.PauseScanning()
 				return &ActionResult{OK: true, Summary: "已暂停上传扫描服务（不影响正在录制的直播流）"}, nil
 			case "stop":
 				app.SetRunning(false)
 				return &ActionResult{OK: true, Summary: "已停止上传服务并通知在途上传取消（录制不受影响）"}, nil
 			case "rescan":
-				app.TriggerScan("ai-rescan")
+				app.TriggerScan("rescan")
 				return &ActionResult{OK: true, Summary: "已触发深度目录重新扫描"}, nil
 			case "relogin":
 				if err := app.Login(); err != nil {
@@ -246,7 +245,7 @@ func (e *Engine) registerSystemActions() {
 		Name:        "remote_check_path",
 		Domain:      "system",
 		Title:       "校验 OpenList 远端路径",
-		Description: "实时验证 OpenList 登录及指定远端挂载根目录是否存在（留空字段自动回落当前系统配置）。",
+		Description: "实时验证 OpenList 登录及指定远端挂载根目录是否存在（仅原地址可复用现有凭据，更换服务需管理员和新凭据）。",
 		Scope:       ScopeRead,
 		Risk:        RiskRead,
 		InputSchema: map[string]any{
@@ -269,21 +268,9 @@ func (e *Engine) registerSystemActions() {
 				return nil, err
 			}
 			cur := e.store.Get()
-			srv := strings.TrimSpace(in.RemoteServer)
-			if srv == "" {
-				srv = strings.TrimSpace(cur.RemoteServer)
-			}
-			u, perr := url.Parse(srv)
-			if perr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-				return nil, errInvalidArgs("远端服务器地址无效，需以 http:// 或 https:// 开头", "检查 remote_server 参数")
-			}
-			user := strings.TrimSpace(in.RemoteUser)
-			if user == "" {
-				user = cur.RemoteUser
-			}
-			pass := in.RemotePass
-			if pass == "" {
-				pass = cur.RemotePass
+			srv, user, pass, err := remote.ResolveCheckCredentials(cur.RemoteServer, cur.RemoteUser, cur.RemotePass, in.RemoteServer, in.RemoteUser, in.RemotePass, call.Caller.Scope.Allows(ScopeAdmin))
+			if err != nil {
+				return nil, errInvalidArgs(err.Error(), "请使用已配置的 OpenList 地址检查挂载路径")
 			}
 			baseInput := in.RemoteBasePath
 			if strings.TrimSpace(baseInput) == "" {
@@ -631,7 +618,23 @@ func (e *Engine) registerSystemActions() {
 			}
 
 			probe := e.store.Get()
+			original := probe
 			applyFn(&probe)
+			touchesRemote := in.RemoteServer != nil || in.RemoteUser != nil || in.RemotePass != nil
+			if touchesRemote {
+				if err := remote.ValidateCredentialChange(original.RemoteServer, original.RemoteUser, original.RemotePass, probe.RemoteServer, probe.RemoteUser, probe.RemotePass); err != nil {
+					return nil, errInvalidArgs(err.Error(), "")
+				}
+				changed := !remote.SameService(original.RemoteServer, probe.RemoteServer)
+				if changed || call.ConfirmToken != "" {
+					if !call.Caller.Scope.Allows(ScopeAdmin) {
+						return nil, &ActionError{HTTPStatus: 403, Code: "FORBIDDEN_SCOPE", Message: "更换 OpenList 地址需要 admin 权限"}
+					}
+					if blocked, ok := call.CheckDestructiveConfirm("更换 OpenList 服务并更新配置", map[string]any{"changes": changes, "previous_server": original.RemoteServer}); !ok {
+						return blocked, nil
+					}
+				}
+			}
 			if len(changes) == 0 {
 				return nil, errInvalidArgs("未提供任何需要修改的配置字段", "请至少传入一个可修改字段，如 day_rate / workers / enable_upload")
 			}
@@ -644,10 +647,21 @@ func (e *Engine) registerSystemActions() {
 				}, nil
 			}
 
-			call.SaveUndoConfig("全局配置修改：" + strings.Join(changes, ", "))
+			if err := call.SaveUndoConfig("全局配置修改：" + strings.Join(changes, ", ")); err != nil {
+				return nil, err
+			}
 			prev := e.store.Get()
 			changes = changes[:0]
-			if err := e.store.UpdateAndSave(applyFn); err != nil {
+			if err := e.store.UpdateAndSaveChecked(func(next *config.Config) error {
+				if touchesRemote && (next.RemoteServer != original.RemoteServer || next.RemoteUser != original.RemoteUser || next.RemotePass != original.RemotePass) {
+					return errConflict("远端配置已变化，请重新核对后提交", "")
+				}
+				applyFn(next)
+				return nil
+			}); err != nil {
+				if ae, ok := err.(*ActionError); ok {
+					return nil, ae
+				}
 				return nil, errInternal("保存全局配置失败: " + err.Error())
 			}
 			saved := e.store.Get()

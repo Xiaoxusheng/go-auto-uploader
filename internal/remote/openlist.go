@@ -55,11 +55,24 @@ func NewOpenListClient(baseURL, user, pass string, httpClient *http.Client) *Ope
 			},
 		}
 	}
+	// OpenList 的登录和存储请求带凭据，不让重定向将请求转发给别的服务。
+	// 复制客户端避免修改调用方共享的 HTTP 配置。
+	guarded := *httpClient
+	prior := guarded.CheckRedirect
+	guarded.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || len(via) == 0 || req.URL.User != nil || req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+			return http.ErrUseLastResponse
+		}
+		if prior != nil {
+			return prior(req, via)
+		}
+		return nil
+	}
 	return &OpenListClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		user:    user,
 		pass:    pass,
-		httpCli: httpClient,
+		httpCli: &guarded,
 	}
 }
 

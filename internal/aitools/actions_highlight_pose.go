@@ -333,7 +333,9 @@ func (e *Engine) registerHighlightAndPoseActions() {
 				if e.deps.PoseApplyBest == nil {
 					return nil, errInternal("姿态参数发布服务未注入")
 				}
-				call.SaveUndoConfig("应用姿态重定标最优参数")
+				if err := call.SaveUndoConfig("应用姿态重定标最优参数"); err != nil {
+					return nil, err
+				}
 				res, err := e.deps.PoseApplyBest()
 				if err != nil {
 					return nil, errConflict(err.Error(), "请确认姿态门已开启且存在可读的重定标结果")

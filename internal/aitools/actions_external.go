@@ -179,7 +179,9 @@ func (e *Engine) registerExternalActions() {
 				if call.DryRun {
 					return &ActionResult{OK: true, DryRun: true, Summary: fmt.Sprintf("[预演] 将向外置名单追加 %d 条记录", len(in.Items))}, nil
 				}
-				call.SaveUndoExtStreamers(fmt.Sprintf("外置名单追加 %d 条", len(in.Items)))
+				if err := call.SaveUndoExtStreamers(fmt.Sprintf("外置名单追加 %d 条", len(in.Items))); err != nil {
+					return nil, err
+				}
 				if err := e.deps.WriteExtStreamers(in.Items, true); err != nil {
 					return nil, errInternal("追加外置名单失败: " + err.Error())
 				}
@@ -208,7 +210,9 @@ func (e *Engine) registerExternalActions() {
 				if call.DryRun {
 					return &ActionResult{OK: true, DryRun: true, Summary: fmt.Sprintf("[预演] 将把外置主播 %s 设为 active=%v", cur[idx].URL, nextActive)}, nil
 				}
-				call.SaveUndoExtStreamers(fmt.Sprintf("外置名单切换 %s -> active=%v", cur[idx].URL, nextActive))
+				if err := call.SaveUndoExtStreamers(fmt.Sprintf("外置名单切换 %s -> active=%v", cur[idx].URL, nextActive)); err != nil {
+					return nil, err
+				}
 				cur[idx].Active = nextActive
 				if err := e.deps.WriteExtStreamers(cur, false); err != nil {
 					return nil, errInternal("写回外置名单失败: " + err.Error())
@@ -242,7 +246,9 @@ func (e *Engine) registerExternalActions() {
 				); !ok {
 					return blocked, nil
 				}
-				call.SaveUndoExtStreamers(fmt.Sprintf("外置名单移除 %d 条", len(removed)))
+				if err := call.SaveUndoExtStreamers(fmt.Sprintf("外置名单移除 %d 条", len(removed))); err != nil {
+					return nil, err
+				}
 				if err := e.deps.WriteExtStreamers(next, false); err != nil {
 					return nil, errInternal("写回外置名单失败: " + err.Error())
 				}
@@ -252,13 +258,15 @@ func (e *Engine) registerExternalActions() {
 				if !call.Caller.Scope.Allows(ScopeAdmin) {
 					return nil, &ActionError{HTTPStatus: 403, Code: "FORBIDDEN_SCOPE", Message: "整表替换外置名单需要 admin 权限"}
 				}
-				if blocked, ok := call.CheckDestructiveConfirm(
+				if blocked, ok := call.confirmTargets(
 					fmt.Sprintf("用新列表(%d 条)整表覆盖当前外置名单(%d 条)", len(in.Items), len(cur)),
-					map[string]any{"old_count": len(cur), "new_count": len(in.Items)},
+					map[string]any{"old_count": len(cur), "new_count": len(in.Items)}, cur,
 				); !ok {
 					return blocked, nil
 				}
-				call.SaveUndoExtStreamers(fmt.Sprintf("外置名单整表替换(%d->%d)", len(cur), len(in.Items)))
+				if err := call.SaveUndoExtStreamers(fmt.Sprintf("外置名单整表替换(%d->%d)", len(cur), len(in.Items))); err != nil {
+					return nil, err
+				}
 				if err := e.deps.WriteExtStreamers(in.Items, false); err != nil {
 					return nil, errInternal("写回外置名单失败: " + err.Error())
 				}

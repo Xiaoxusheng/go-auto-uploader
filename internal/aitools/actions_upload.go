@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"upload/internal/app"
@@ -214,13 +212,13 @@ func (e *Engine) registerUploadActions() {
 				return &ActionResult{
 					OK:      true,
 					DryRun:  true,
-					Summary: fmt.Sprintf("[预演] 将触发重扫以重试当前 %d 条失败队列任务", atomic.LoadInt64(&app.QueueFailCount)),
+					Summary: fmt.Sprintf("[预演] 将触发重扫以重试当前 %d 条失败队列任务", app.SnapshotUploadQueue("fail").Count),
 				}, nil
 			}
-			app.TriggerScan("ai-retry-fail")
+			app.TriggerScan("rescan")
 			return &ActionResult{
 				OK:      true,
-				Summary: fmt.Sprintf("已触发重试扫描（当前失败记录数：%d）", atomic.LoadInt64(&app.QueueFailCount)),
+				Summary: fmt.Sprintf("已触发重试扫描（当前失败记录数：%d）", app.SnapshotUploadQueue("fail").Count),
 			}, nil
 		},
 	})
@@ -255,28 +253,21 @@ func (e *Engine) registerUploadActions() {
 			if target != "fail" && target != "success" {
 				return nil, errInvalidArgs("target 必须为 fail 或 success", "示例：{\"target\":\"fail\"}")
 			}
-			var count int64
+			snapshot := app.SnapshotUploadQueue(target)
 			label := "失败队列"
-			if target == "fail" {
-				count = atomic.LoadInt64(&app.QueueFailCount)
-			} else {
-				count = atomic.LoadInt64(&app.QueueSuccessCount)
+			if target == "success" {
 				label = "成功展示队列"
 			}
 			if blocked, ok := call.CheckDestructiveConfirm(
-				fmt.Sprintf("清空%s（当前 %d 条记录）", label, count),
-				map[string]any{"target": target, "count": count},
+				fmt.Sprintf("清空%s（当前 %d 条记录）", label, snapshot.Count),
+				map[string]any{"target": target, "count": snapshot.Count, "revision": snapshot.Revision},
 			); !ok {
 				return blocked, nil
 			}
-			if target == "fail" {
-				app.QueueFail = sync.Map{}
-				atomic.StoreInt64(&app.QueueFailCount, 0)
-			} else {
-				app.QueueSuccess = sync.Map{}
-				atomic.StoreInt64(&app.QueueSuccessCount, 0)
+			if !app.ClearUploadQueue(target, &snapshot) {
+				return nil, errConflict("上传队列已变化，本次没有清空记录", "请重新获取队列并确认")
 			}
-			return &ActionResult{OK: true, Summary: fmt.Sprintf("已清空%s（原 %d 条记录）", label, count)}, nil
+			return &ActionResult{OK: true, Summary: fmt.Sprintf("已清空%s（原 %d 条记录）", label, snapshot.Count)}, nil
 		},
 	})
 }

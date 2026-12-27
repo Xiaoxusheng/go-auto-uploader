@@ -182,7 +182,7 @@ func HandleFile(path string) {
 
 func handleFile(ctx context.Context, path string) {
 	// 入队和真正开始上传可能相隔很久，以出队时的开关为准。
-	if ctx.Err() != nil || !AppCfg().EnableUpload {
+	if ctx.Err() != nil || !IsRunning() || !AppCfg().EnableUpload {
 		return
 	}
 	// 「只传高光」的主播：原片直接跳过，只放行其「高光」子目录下的产物。
@@ -420,7 +420,7 @@ func manageWorkers() {
 			handleFile(taskCtx, path)
 		}
 	}, func() bool {
-		return !IsRunning() || !AppCfg().EnableUpload
+		return !waitForUpload(AppCtx) || !AppCfg().EnableUpload
 	})
 	UploadPool.Start(AppCtx, func() int { return AppCfg().Workers })
 
@@ -432,7 +432,7 @@ func manageWorkers() {
 			case <-AppCtx.Done():
 				return
 			case <-t.C:
-				atomic.StoreInt64(&QueueCount, TaskQueue.Pending())
+				atomic.StoreInt64(&QueueCount, pendingUploads())
 			}
 		}
 	}()

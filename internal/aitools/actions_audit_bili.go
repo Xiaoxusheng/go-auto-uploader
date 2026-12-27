@@ -2,6 +2,7 @@ package aitools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,7 +11,6 @@ import (
 
 	"upload/internal/app"
 	"upload/internal/bilibili"
-	"upload/internal/config"
 	"upload/internal/recorder"
 )
 
@@ -128,7 +128,7 @@ func (e *Engine) registerAuditAndBiliActions() {
 		Name:        "ai_undo_last_write",
 		Domain:      "audit",
 		Title:       "撤销 AI 最近一次配置或名单修改",
-		Description: "从写前自动快照中恢复 config.json / builtin_urls.txt / 外置名单到修改前的状态，支持 dry_run 预览将要回滚哪一步。",
+		Description: "仅还原原操作改动的配置字段，或恢复内置/外置名单。后续修改冲突时保留快照，支持 dry_run 预演。",
 		Scope:       ScopeOperate,
 		Risk:        RiskWrite,
 		InputSchema: map[string]any{
@@ -145,8 +145,14 @@ func (e *Engine) registerAuditAndBiliActions() {
 				return nil, err
 			}
 			snap, err := e.audit.PeekUndo(in.AuditID)
-			if err != nil {
+			if errors.Is(err, errMissingUndo) {
 				return nil, errNotFound(err.Error(), "可先调用 ai_list_audit 查看当前可撤销的快照清单")
+			}
+			if err != nil {
+				return nil, errInternal("无法读取撤销快照: " + err.Error())
+			}
+			if err := e.restoreUndo(snap, call.DryRun); err != nil {
+				return nil, err
 			}
 			if call.DryRun {
 				return &ActionResult{
@@ -155,43 +161,6 @@ func (e *Engine) registerAuditAndBiliActions() {
 					Summary: fmt.Sprintf("[预演] 将回滚快照 %s（原操作：%s / %s / 种类：%s）", snap.AuditID, snap.Action, snap.Summary, snap.Kind),
 					Data:    map[string]any{"audit_id": snap.AuditID, "time": snap.Time, "action": snap.Action, "kind": snap.Kind, "summary": snap.Summary},
 				}, nil
-			}
-			snap, err = e.audit.PopUndo(in.AuditID)
-			if err != nil {
-				return nil, errNotFound(err.Error(), "")
-			}
-			switch snap.Kind {
-			case "config":
-				if snap.ConfigState == nil {
-					return nil, errInternal("快照配置状态为空")
-				}
-				// 恢复配置时保护当前 AI 密钥表不被意外回滚覆盖
-				if err := e.store.UpdateAndSave(func(cur *config.Config) {
-					keepAI := cur.AI
-					keepUser, keepPass := cur.DashboardUser, cur.DashboardPass
-					*cur = *snap.ConfigState
-					cur.AI = keepAI
-					cur.DashboardUser = keepUser
-					cur.DashboardPass = keepPass
-				}); err != nil {
-					return nil, errInternal("回滚 config.json 失败: " + err.Error())
-				}
-				nextB := e.store.Get().Builtin
-				recorder.SetConfig(&nextB)
-				app.TriggerScan("ai-undo-config")
-			case "builtin_urls":
-				if err := recorder.RestoreAnchorLines(snap.TextState); err != nil {
-					return nil, errInternal("回滚 builtin_urls.txt 失败: " + err.Error())
-				}
-			case "ext_streamers":
-				if e.deps.RestoreExtRawFile == nil {
-					return nil, errInternal("外置名单恢复器未注入")
-				}
-				if err := e.deps.RestoreExtRawFile(snap.TextState); err != nil {
-					return nil, errInternal("回滚外置名单失败: " + err.Error())
-				}
-			default:
-				return nil, errInternal("未知快照类型: " + snap.Kind)
 			}
 			return &ActionResult{
 				OK:      true,

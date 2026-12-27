@@ -161,9 +161,10 @@ func (m *KeyManager) UpdateKey(id string, in UpdateKeyInput) (*config.AIAPIKey, 
 		return nil, fmt.Errorf("Key ID 不能为空")
 	}
 	var updated *config.AIAPIKey
-	var notFound bool
-	var invalidErr error
-	err := m.store.UpdateAndSave(func(c *config.Config) {
+	if in.Scope != nil && ScopeLevel(*in.Scope) == 0 {
+		return nil, fmt.Errorf("无效权限范围 %q", *in.Scope)
+	}
+	err := m.store.UpdateAndSaveChecked(func(c *config.Config) error {
 		for i := range c.AI.APIKeys {
 			if c.AI.APIKeys[i].ID != id {
 				continue
@@ -172,10 +173,6 @@ func (m *KeyManager) UpdateKey(id string, in UpdateKeyInput) (*config.AIAPIKey, 
 				c.AI.APIKeys[i].Name = strings.TrimSpace(*in.Name)
 			}
 			if in.Scope != nil {
-				if ScopeLevel(*in.Scope) == 0 {
-					invalidErr = fmt.Errorf("无效权限范围 %q", *in.Scope)
-					return
-				}
 				c.AI.APIKeys[i].Scope = string(*in.Scope)
 			}
 			if in.RequireConfirmForDestructive != nil {
@@ -190,16 +187,10 @@ func (m *KeyManager) UpdateKey(id string, in UpdateKeyInput) (*config.AIAPIKey, 
 			cp := c.AI.APIKeys[i]
 			cp.KeyHash = ""
 			updated = &cp
-			return
+			return nil
 		}
-		notFound = true
+		return fmt.Errorf("未找到 Key: %s", id)
 	})
-	if invalidErr != nil {
-		return nil, invalidErr
-	}
-	if notFound {
-		return nil, fmt.Errorf("未找到 Key: %s", id)
-	}
 	if err != nil {
 		return nil, err
 	}

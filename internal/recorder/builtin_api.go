@@ -2,6 +2,7 @@ package recorder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -316,12 +317,7 @@ func apiRecorderAdd(w http.ResponseWriter, r *http.Request) {
 		if platformName == "" {
 			platformName = d.Platform
 		}
-		setBuiltinTaskFlags(platformName, roomID, addFlags)
 		key := platformName + "_" + roomID
-
-		if customName != "" {
-			builtinCustomNames.Store(key, customName)
-		}
 
 		if _, exists := builtinActiveTasks.Load(key); exists {
 			duplicateCount++
@@ -333,7 +329,14 @@ func apiRecorderAdd(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		syncBuiltinAnchorToTxt("add", platformName, roomID, fullLineToSave)
+		if err := syncBuiltinAnchorToTxt("add", platformName, roomID, fullLineToSave); err != nil {
+			hookJSONErr(w, r, http.StatusInternalServerError, "保存监控名单失败")
+			return
+		}
+		setBuiltinTaskFlags(platformName, roomID, addFlags)
+		if customName != "" {
+			builtinCustomNames.Store(key, customName)
+		}
 
 		displayName := customName
 		if displayName == "" {
@@ -441,8 +444,11 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 		qualityChanged := cur.Quality != prev.Quality
 		segmentChanged := cur.SegmentTime != prev.SegmentTime
 		danmakuChanged := cur.Danmaku != prev.Danmaku
+		if err := persistBuiltinFlagsToTxt(req.Platform, req.RoomID, cur); err != nil {
+			hookJSONErr(w, r, http.StatusInternalServerError, "保存监控名单失败")
+			return
+		}
 		setBuiltinTaskFlags(req.Platform, req.RoomID, cur)
-		persistBuiltinFlagsToTxt(req.Platform, req.RoomID, cur)
 		if existing, ok := builtinStatusMap.Load(key); ok {
 			task := *(existing.(*BuiltinTaskStatus))
 			task.Record = cur.Record
@@ -497,11 +503,14 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "pause":
+		if err := syncBuiltinAnchorToTxt("pause", req.Platform, req.RoomID, ""); err != nil {
+			hookJSONErr(w, r, http.StatusInternalServerError, "保存监控名单失败")
+			return
+		}
 		builtinTaskStates.Store(key, "paused")
 		if cancel, ok := builtinCancels.Load(key); ok {
 			cancel.(context.CancelFunc)()
 		}
-		syncBuiltinAnchorToTxt("pause", req.Platform, req.RoomID, "")
 		if existing, ok := builtinStatusMap.Load(key); ok {
 			// ✨ 优化：值拷贝避免读写竞争引发脏数据导致前台乱跳
 			task := *(existing.(*BuiltinTaskStatus))
@@ -510,8 +519,11 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 			builtinStatusMap.Store(key, &task)
 		}
 	case "resume":
+		if err := syncBuiltinAnchorToTxt("resume", req.Platform, req.RoomID, ""); err != nil {
+			hookJSONErr(w, r, http.StatusInternalServerError, "保存监控名单失败")
+			return
+		}
 		builtinTaskStates.Store(key, "running")
-		syncBuiltinAnchorToTxt("resume", req.Platform, req.RoomID, "")
 		if existing, ok := builtinStatusMap.Load(key); ok {
 			// ✨ 优化：值拷贝避免并发竞争
 			task := *(existing.(*BuiltinTaskStatus))
@@ -558,11 +570,14 @@ func apiRecorderControl(w http.ResponseWriter, r *http.Request) {
 			cancel.(context.CancelFunc)()
 		}
 	case "delete":
+		if err := syncBuiltinAnchorToTxt("delete", req.Platform, req.RoomID, ""); err != nil {
+			hookJSONErr(w, r, http.StatusInternalServerError, "保存监控名单失败")
+			return
+		}
 		builtinTaskStates.Store(key, "deleted")
 		if cancel, ok := builtinCancels.Load(key); ok {
 			cancel.(context.CancelFunc)()
 		}
-		syncBuiltinAnchorToTxt("delete", req.Platform, req.RoomID, "")
 		builtinStatusMap.Delete(key)
 		builtinActiveTasks.Delete(key)
 		clearBuiltinDebounce(key)
@@ -635,7 +650,16 @@ func apiRecorderControlAll(w http.ResponseWriter, r *http.Request) {
 	hookJSONOK(w, r, nil)
 }
 
+// ErrAnchorSetChanged 表示名单和确认时的房间集合不一致，需刷新后重试。
+var ErrAnchorSetChanged = errors.New("监控名单已变化，请重新确认")
+
 func saveAllPaused(paused bool) error {
+	return savePausedForTargets(paused, nil)
+}
+
+// expected 非空时只允许操作指定房间，写入前在同一把锁下核对磁盘名单。
+// 老控制台不传 expected，保留手工编写名单的整表启停语义。
+func savePausedForTargets(paused bool, expected map[string]bool) error {
 	builtinAnchorLinesMutex.Lock()
 	defer builtinAnchorLinesMutex.Unlock()
 	content, err := os.ReadFile("builtin_urls.txt")
@@ -645,10 +669,26 @@ func saveAllPaused(paused bool) error {
 	raw := strings.TrimPrefix(string(content), "\ufeff")
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	lines := strings.Split(raw, "\n")
+	seen := 0
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "\ufeff"))
 		if trimmed == "" {
 			continue
+		}
+		if expected != nil {
+			_, platform, roomID, _, _, _ := parseBuiltinLine(trimmed)
+			if platform == "" || roomID == "" {
+				continue
+			}
+			key := platform + "_" + roomID
+			first, ok := expected[key]
+			if !ok {
+				return ErrAnchorSetChanged
+			}
+			if first {
+				expected[key] = false
+				seen++
+			}
 		}
 		if paused && !strings.HasPrefix(trimmed, "#") {
 			lines[i] = "#" + trimmed
@@ -657,6 +697,9 @@ func saveAllPaused(paused bool) error {
 		} else {
 			lines[i] = trimmed
 		}
+	}
+	if expected != nil && seen != len(expected) {
+		return ErrAnchorSetChanged
 	}
 	return writeBuiltinURLsFile([]byte(strings.Join(lines, "\n")))
 }

@@ -252,7 +252,7 @@ func newConfigCheckRemoteCmd() *cobra.Command {
 		Use:   "check-remote",
 		Short: "预检 OpenList 登录连通性与远端挂载根目录",
 		Long: "在保存或调整 OpenList 远端配置前，实时校验登录凭据与挂载根目录是否存在。\n" +
-			"未传入的字段自动沿用服务端当前配置。\n" +
+			"仅目标地址与当前配置一致时自动沿用旧凭据；切换其他服务地址须提供新账号与密码文件。\n" +
 			"  ucli config check-remote\n" +
 			"  ucli config check-remote --remote-base /百度网盘",
 		Args: noArgs,

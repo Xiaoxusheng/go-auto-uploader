@@ -78,6 +78,9 @@ var (
 
 	Running   bool
 	RunningMu sync.RWMutex
+	// 仅在暂停调度时非空，恢复或停止都会唤醒等待的 worker。
+	scanResume chan struct{}
+	heldUploads atomic.Int64
 	// 每轮运行共享取消信号。恢复时创建新上下文，旧传输即使迟到也保持取消。
 	uploadCtx, cancelUploads = context.WithCancel(context.Background())
 
@@ -128,11 +131,46 @@ func IsRunning() bool {
 	return Running
 }
 
-// SetRunning 设置运行开关。
+// PauseScanning 挂起扫描和新任务，保留已经开始的传输及其取消上下文。
+func PauseScanning() {
+	RunningMu.Lock()
+	defer RunningMu.Unlock()
+	if Running {
+		Running = false
+		scanResume = make(chan struct{})
+	}
+}
+
+// waitForUpload 在 worker 出队后检查调度状态。暂停时保留该路径的去重标记，
+// 停止或退出时返回 false，由 worker 释放路径。
+func waitForUpload(ctx context.Context) bool {
+	for {
+		RunningMu.RLock()
+		resume, running := scanResume, Running
+		RunningMu.RUnlock()
+		if resume == nil {
+			return running && ctx.Err() == nil
+		}
+		heldUploads.Add(1)
+		select {
+		case <-ctx.Done():
+			heldUploads.Add(-1)
+			return false
+		case <-resume:
+			heldUploads.Add(-1)
+		}
+	}
+}
+
+// SetRunning 启动或完全停止。停止同时取消在途任务。
 func SetRunning(v bool) {
 	RunningMu.Lock()
 	defer RunningMu.Unlock()
 	Running = v
+	if scanResume != nil {
+		close(scanResume)
+		scanResume = nil
+	}
 	if !v {
 		cancelUploads()
 	} else if uploadCtx.Err() != nil {

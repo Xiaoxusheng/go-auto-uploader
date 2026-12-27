@@ -482,9 +482,17 @@ func TestCommands(t *testing.T) {
 				afterCfg.Builtin.HighlightPoseGate.VisMin != 0.6 {
 				t.Errorf("%s 模式下 config set workers 后丢掉了保留字段: %+v", mode, afterCfg)
 			}
-			// 远端路径预检：指向不可达端口应返回 ok=false 与非零退出码，同时 --json 干净输出结构。
-			r = expect{code: ExitFailure, stderr: []string{"预检未通过"}}.check(t, "config", "check-remote",
+			// 远端路径预检安全边界：更换目标地址但不给新凭据必须被拒绝（防止向新地址泄漏旧密码）。
+			expect{code: ExitFailure, stderr: []string{"完整的新凭据"}}.check(t, "config", "check-remote",
 				"--remote-server", "http://127.0.0.1:1", "--remote-base", "/百度网盘", "--json")
+			// 提供独立新凭据指向不可达端口：应返回 ok=false 与非零退出码，同时 --json 干净输出结构。
+			probePassFile := filepath.Join(t.TempDir(), "probe_pass.txt")
+			if err := os.WriteFile(probePassFile, []byte("brand-new-probe-pass\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r = expect{code: ExitFailure, stderr: []string{"预检未通过"}}.check(t, "config", "check-remote",
+				"--remote-server", "http://127.0.0.1:1", "--remote-user", "probeuser", "--remote-pass-file", probePassFile,
+				"--remote-base", "/百度网盘", "--json")
 			if m := decodeJSON(t, r); m["ok"] != false || m["resolved_base"] != "/百度网盘" {
 				t.Errorf("check-remote --json = %v", m)
 			}

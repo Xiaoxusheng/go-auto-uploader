@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"upload/internal/ratelimit"
@@ -135,7 +134,13 @@ func (p *ProgressReader) Read(b []byte) (int, error) {
 
 // CleanupFailedTasksByPath 清理同路径失败任务残留。
 func CleanupFailedTasksByPath(targetPath string) {
-	LiveTasks.Range(func(key, value interface{}) bool {
+	uploadQueueMu.Lock()
+	defer uploadQueueMu.Unlock()
+	QueueFail.Range(func(key, _ any) bool {
+		value, ok := LiveTasks.Load(key)
+		if !ok {
+			return true
+		}
 		task := value.(*Task)
 		task.Mu.RLock()
 		p := task.Path
@@ -144,9 +149,7 @@ func CleanupFailedTasksByPath(targetPath string) {
 
 		if p == targetPath && st == "failed" {
 			LiveTasks.Delete(key)
-			if _, loaded := QueueFail.LoadAndDelete(key); loaded {
-				atomic.AddInt64(&QueueFailCount, -1)
-			}
+			failedIndex.removeLocked(key)
 		}
 		return true
 	})
@@ -192,10 +195,7 @@ func upload(parent context.Context, client *remote.OpenListClient, local, remote
 		Status:    "uploading",
 		CreatedAt: startTime,
 	}
-	LiveTasks.Store(taskID, newTask)
-
-	QueueUploading.Store(taskID, struct{}{})
-	atomic.AddInt64(&QueueUploadingCount, 1)
+	registerUploadTask(newTask)
 
 	BroadcastWS("uploadProgress", map[string]interface{}{
 		"id":        taskID,
@@ -213,10 +213,7 @@ func upload(parent context.Context, client *remote.OpenListClient, local, remote
 	putRes, err := client.Put(ctx, remotePath, pr, size)
 
 	if parent.Err() != nil {
-		if _, loaded := QueueUploading.LoadAndDelete(taskID); loaded {
-			atomic.AddInt64(&QueueUploadingCount, -1)
-		}
-		LiveTasks.Delete(taskID)
+		finishUploadTask(newTask, "canceled", "")
 		const reason = "上传已取消，保留本地文件"
 		AddHistory(local, remotePath, size, "failed", time.Since(startTime).Seconds(), reason)
 		BroadcastWS("taskDone", map[string]any{"id": taskID, "status": "fail", "error": reason})
@@ -227,20 +224,7 @@ func upload(parent context.Context, client *remote.OpenListClient, local, remote
 		log.Printf("[UPLOAD][HTTP][ERR] %s -> %v", filepath.Base(local), err)
 		SendAlert("error", "上传连接失败", "无法连接远端服务器: "+err.Error())
 
-		if val, exists := LiveTasks.Load(taskID); exists {
-			task := val.(*Task)
-			task.Mu.Lock()
-			task.Status = "failed"
-			task.Error = err.Error()
-			task.EndTime = time.Now()
-			task.Mu.Unlock()
-		}
-
-		if _, loaded := QueueUploading.LoadAndDelete(taskID); loaded {
-			atomic.AddInt64(&QueueUploadingCount, -1)
-		}
-		QueueFail.Store(taskID, struct{}{})
-		atomic.AddInt64(&QueueFailCount, 1)
+		finishUploadTask(newTask, "failed", err.Error())
 
 		AddHistory(local, remotePath, size, "failed", time.Since(startTime).Seconds(), err.Error())
 		BroadcastWS("taskDone", map[string]interface{}{"id": taskID, "status": "fail", "error": err.Error()})
@@ -254,20 +238,7 @@ func upload(parent context.Context, client *remote.OpenListClient, local, remote
 
 	conflict := isRemoteNameConflict(putRes.Message)
 	if putRes.OK() && !conflict {
-		if val, exists := LiveTasks.Load(taskID); exists {
-			task := val.(*Task)
-			task.Mu.Lock()
-			task.Status = "success"
-			task.Progress = 100
-			task.EndTime = time.Now()
-			task.Mu.Unlock()
-		}
-
-		if _, loaded := QueueUploading.LoadAndDelete(taskID); loaded {
-			atomic.AddInt64(&QueueUploadingCount, -1)
-		}
-		QueueSuccess.Store(taskID, struct{}{})
-		atomic.AddInt64(&QueueSuccessCount, 1)
+		finishUploadTask(newTask, "success", "")
 
 		AddHistory(local, remotePath, size, "success", time.Since(startTime).Seconds(), "")
 		BroadcastWS("taskDone", map[string]interface{}{
@@ -292,20 +263,7 @@ func upload(parent context.Context, client *remote.OpenListClient, local, remote
 	errMsg := fmt.Sprintf("远端拒绝 (Code: %d, 报错: %s)%s", putRes.Code, putRes.Message, hint)
 	SendAlert("error", "上传遭拒绝", fmt.Sprintf("文件: %s\n远端路径: %s\n状态码: %d\n详细报错: %s%s", filepath.Base(local), remotePath, putRes.Code, putRes.Message, hint))
 
-	if val, exists := LiveTasks.Load(taskID); exists {
-		task := val.(*Task)
-		task.Mu.Lock()
-		task.Status = "failed"
-		task.Error = errMsg
-		task.EndTime = time.Now()
-		task.Mu.Unlock()
-	}
-
-	if _, loaded := QueueUploading.LoadAndDelete(taskID); loaded {
-		atomic.AddInt64(&QueueUploadingCount, -1)
-	}
-	QueueFail.Store(taskID, struct{}{})
-	atomic.AddInt64(&QueueFailCount, 1)
+	finishUploadTask(newTask, "failed", errMsg)
 
 	AddHistory(local, remotePath, size, "failed", time.Since(startTime).Seconds(), errMsg)
 	BroadcastWS("taskDone", map[string]interface{}{"id": taskID, "status": "fail", "error": errMsg})

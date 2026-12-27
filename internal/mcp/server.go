@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -96,6 +97,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request, caller aitool
 			})
 			return
 		}
+		if len(batch) == 0 {
+			writeRPC(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "批量请求不能为空"}})
+			return
+		}
 		responses := make([]rpcResponse, 0, len(batch))
 		for _, req := range batch {
 			if resp, hasResp := s.HandleMessage(r.Context(), req, caller); hasResp {
@@ -144,24 +149,34 @@ func (s *Server) HandleRaw(ctx context.Context, raw []byte, caller aitools.Calle
 	return json.Marshal(resp)
 }
 
+func validRequestID(id json.RawMessage) bool {
+	id = bytes.TrimSpace(id)
+	if len(id) == 0 || !json.Valid(id) {
+		return false
+	}
+	if id[0] == '"' {
+		return true
+	}
+	if id[0] == '-' {
+		id = id[1:]
+	}
+	return len(id) > 0 && bytes.IndexFunc(id, func(r rune) bool { return r < '0' || r > '9' }) < 0
+}
+
 // HandleMessage 路由单条 MCP JSON-RPC 2.0 消息。
 func (s *Server) HandleMessage(ctx context.Context, req rpcRequest, caller aitools.Caller) (rpcResponse, bool) {
-	// 无 ID 或显式 notifications/* 属于通知，无需响应
-	isNotification := len(req.ID) == 0 || string(req.ID) == "null" || strings.HasPrefix(req.Method, "notifications/")
-	if strings.HasPrefix(req.Method, "notifications/") {
+	// 只有真正的 MCP 通知允许无 ID。请求格式不合法时必须在进入业务层前返回。
+	if req.JSONRPC == "2.0" && strings.HasPrefix(req.Method, "notifications/") && len(req.ID) == 0 {
 		return rpcResponse{}, false
+	}
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" || strings.HasPrefix(req.Method, "notifications/") || !validRequestID(req.ID) {
+		return rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "无效 MCP 请求，请提供 JSON-RPC 2.0 及字符串或整数 ID"}}, true
 	}
 
 	okResp := func(result any) (rpcResponse, bool) {
-		if isNotification {
-			return rpcResponse{}, false
-		}
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: result}, true
 	}
 	errResp := func(code int, msg string) (rpcResponse, bool) {
-		if isNotification {
-			return rpcResponse{}, false
-		}
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: code, Message: msg}}, true
 	}
 
@@ -273,7 +288,13 @@ func (s *Server) HandleMessage(ctx context.Context, req rpcRequest, caller aitoo
 			return errResp(-32002, "未知资源 URI: "+p.URI)
 		}
 		res, _ := s.engine.Invoke(ctx, caller, act, json.RawMessage(`{"limit":200}`), aitools.InvokeOptions{})
-		raw, _ := json.MarshalIndent(res.Data, "", "  ")
+		if !res.OK {
+			return errResp(-32603, "资源读取失败: "+res.Message)
+		}
+		raw, err := json.MarshalIndent(res.Data, "", "  ")
+		if err != nil {
+			return errResp(-32603, "资源响应编码失败")
+		}
 		return okResp(map[string]any{
 			"contents": []map[string]any{{
 				"uri":      p.URI,
