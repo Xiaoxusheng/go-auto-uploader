@@ -62,7 +62,6 @@ type AnchorControlOutput struct {
 func AddLines(defaultPlatform string, lines []string) AddAnchorsSummary {
 	summary := AddAnchorsSummary{Items: make([]AddAnchorLineResult, 0, len(lines))}
 	nameRe := regexp.MustCompile(`【([^】]+)】`)
-	urlRe := regexp.MustCompile(`https?://[^\s,]+`)
 	shortURLRe := regexp.MustCompile(`https?://v\.douyin\.com/[a-zA-Z0-9\-_]+/?`)
 	b23URLRe := regexp.MustCompile(`https?://b23\.tv/[a-zA-Z0-9\-_/]+`)
 
@@ -96,8 +95,13 @@ func AddLines(defaultPlatform string, lines []string) AddAnchorsSummary {
 		}
 
 		isPausedPrefix := strings.HasPrefix(strings.TrimSpace(line), "#")
-		if foundURL := urlRe.FindString(line); foundURL != "" {
-			line = foundURL
+		line, err := recorderAddURL(line)
+		if err != nil {
+			res.Status = "error"
+			res.Message = err.Error()
+			summary.Errors++
+			summary.Items = append(summary.Items, res)
+			continue
 		}
 
 		if shortURLRe.MatchString(line) {

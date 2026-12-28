@@ -233,6 +233,7 @@ func apiRecorderAdd(w http.ResponseWriter, r *http.Request) {
 	lines := strings.Split(d.URL, "\n")
 	addedCount := 0
 	duplicateCount := 0
+	knownPlatform := d.Platform != ""
 
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -257,10 +258,10 @@ func apiRecorderAdd(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		urlRe := regexp.MustCompile(`https?://[^\s,]+`)
-		foundURL := urlRe.FindString(line)
-		if foundURL != "" {
-			line = foundURL
+		line, err := recorderAddURL(line)
+		if err != nil {
+			hookJSONErr(w, r, http.StatusBadRequest, err.Error())
+			return
 		}
 
 		shortURLRe := regexp.MustCompile(`https?://v\.douyin\.com/[a-zA-Z0-9\-_]+/?`)
@@ -311,6 +312,7 @@ func apiRecorderAdd(w http.ResponseWriter, r *http.Request) {
 		}
 
 		isP, platformName, roomID, customName, _, addFlags := parseBuiltinLine(fullLineToSave)
+		knownPlatform = knownPlatform || platformName != ""
 		if roomID == "" {
 			continue
 		}
@@ -354,12 +356,18 @@ func apiRecorderAdd(w http.ResponseWriter, r *http.Request) {
 
 	triggerBuiltinBroadcast()
 
-	if addedCount == 0 && duplicateCount > 0 {
-		hookJSONErr(w, r, http.StatusBadRequest, "该主播/直播间已存在于列表中，请勿重复添加！")
+	// 明确指定或识别到平台时，不能将无效直播间报成成功。
+	// 未指定且无法识别平台的输入沿用 CLI 的零新增回执。
+	if addedCount == 0 && (knownPlatform || duplicateCount > 0) {
+		message := "未识别到可添加的直播间，请检查地址或房间号"
+		if duplicateCount > 0 {
+			message = "该主播/直播间已存在于列表中，请勿重复添加！"
+		}
+		hookJSONErr(w, r, http.StatusBadRequest, message)
 		return
 	}
 
-	hookJSONOK(w, r, nil)
+	hookJSONOK(w, r, map[string]int{"added": addedCount})
 }
 
 // apiRecorderControl 为列表里的单条项目指派状态机动作（恢复监控、挂起监控、完全剔除、设置录屏/截屏开关等）

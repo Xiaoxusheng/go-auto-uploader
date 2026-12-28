@@ -223,6 +223,9 @@ func boolToInt(b bool) int {
 // ExtractRoomID 从各类直播间 URL 提取统一房间 ID。
 func ExtractRoomID(input string) string {
 	input = strings.TrimSpace(input)
+	if id, err := douyinRecommendationID(input); err != nil || id != "" {
+		return id
+	}
 	if strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://") {
 		u, err := url.Parse(input)
 		if err == nil {
@@ -272,7 +275,7 @@ func ParseLine(line string) (isPaused bool, platform string, roomID string, cust
 		rawURL = line
 	}
 
-	if strings.Contains(rawURL, "douyin.com") || strings.Contains(rawURL, "amemv.com") || strings.Contains(rawURL, "iesdouyin.com") || strings.Contains(rawURL, "douyin") {
+	if strings.Contains(strings.ToLower(rawURL), "douyin") || strings.Contains(rawURL, "amemv.com") {
 		platform = "Douyin"
 	} else if strings.Contains(rawURL, "kuaishou.com") || strings.Contains(rawURL, "chenzhongtech.com") {
 		platform = "Kuaishou"
