@@ -16,6 +16,7 @@
 @source "./radix-dialogs.tsx";
 @source "./overlays.tsx";
 @source "./ai-panel.tsx";
+@source "./pose-cleanup.tsx";
 
 :root{
  --bg:#f3f5f8;--panel:#fff;--panel-2:#f5f7fa;--panel-3:#eef2f7;--card:#fff;

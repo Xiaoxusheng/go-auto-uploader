@@ -40,6 +40,7 @@ import {
 } from './radix-dialogs'
 import { mountGlobalOverlays } from './overlays'
 import { AIPanel, type AIPanelState } from './ai-panel'
+import { PoseCleanupPanel } from './pose-cleanup'
 import './console.css'
 
 // 离线更新间隙旧页面可能拿不到新分包，保留导航按钮和 CSS 高亮。
@@ -276,6 +277,8 @@ const ui = {
       )
     } else if (kind === 'ai_panel') {
       view = <AIPanel state={data as AIPanelState} />
+    } else if (kind === 'pose_cleanup') {
+      view = <PoseCleanupPanel />
     } else {
       view = <PipelineStage state={data as PipelineStageData} />
     }

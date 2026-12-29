@@ -2835,6 +2835,56 @@
         }
 
         /* ===================== 页面：姿态训练 ===================== */
+        .pose-learn, .pose-secondary { margin-bottom: 18px; overflow-wrap: anywhere; }
+        .pose-learn .card-head, .pose-learn-row {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px 14px;
+        }
+        .pose-learn .card-head { justify-content: space-between; margin-bottom: 10px; }
+        .pose-learn-row { font-size: 13px; color: var(--t2); font-variant-numeric: tabular-nums; }
+        .pose-learn-row b { color: var(--t1); font-weight: 600; }
+        .pose-learn .card-sub, .pose-secondary .card-sub { margin-top: 7px; color: var(--t3); }
+        .pose-learn .pose-eval, .pose-learn-review {
+            margin-top: 12px;
+            padding-top: 12px;
+            border-top: 1px solid var(--line);
+        }
+        .pose-learn progress { accent-color: var(--blue); width: min(100%, 180px); }
+        .pose-review-frames {
+            margin: 12px 0;
+            display: grid;
+            grid-template-columns: repeat(8, minmax(0, 1fr));
+            gap: 6px;
+        }
+        .pose-review-frames button {
+            display: grid;
+            min-width: 0;
+            gap: 4px;
+            padding: 3px 3px 5px;
+            background: var(--panel-2);
+            color: var(--t2);
+            font-size: 12px;
+            border: 1px solid var(--line);
+            border-radius: var(--r-sm);
+            cursor: zoom-in;
+        }
+        .pose-review-frames button:is(:focus-visible,:hover) { border-color: var(--blue); color: var(--blue); }
+        .pose-review-frames img { width: 100%; height: clamp(90px, 12vw, 168px); object-fit: contain; border-radius: 5px; }
+        .pose-learn .pose-review-label[aria-pressed=true] { background: var(--blue-dim); border-color: var(--blue); color: var(--blue); }
+        .pose-learn .pose-review-nav { margin-left: auto; }
+        @media (max-width: 900px) {
+            .pose-review-frames { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+            .pose-review-frames img { height: clamp(88px, 25vw, 140px); }
+            .pose-learn .pose-review-nav { margin-left: 0; }
+        }
+        @media (max-width: 640px) {
+            .pose-learn-row { gap: 8px; }
+            .pose-learn .pill { min-height: 40px; }
+            .pose-learn .pose-review-submit { width: 100%; justify-content: center; }
+        }
+
         .pose-page .statrow {
             grid-template-columns: repeat(6, 1fr);
         }
@@ -5051,8 +5101,8 @@
         }
     </style>
     <!-- console:assets -->
-    <link rel="stylesheet" href="/vendor/console/console-D0kEWBpe.css">
-    <script type="module" src="/vendor/console/console-lTELs4Jz.js"></script>
+    <link rel="stylesheet" href="/vendor/console/console-DL3rcbGF.css">
+    <script type="module" src="/vendor/console/console-CgPe67Gf.js"></script>
     <!-- console:end -->
 </head>
 
@@ -7021,18 +7071,21 @@
                                     <div class="pg-head">
                                         <div>
                                             <h1>姿态训练</h1>
-                                            <div class="sub">跟踪切片入池、特征提取与阈值重定标</div>
+                                            <div class="sub">{{ learning.enabled ? '录制或导入视频后，系统自动筛选高置信样本。复核疑难片段可补充训练数据。' : '跟踪切片入池、特征提取与阈值重定标' }}</div>
                                         </div>
                                         <div class="pg-tools chips">
                                             <span v-if="poseT.summary.train_ready === false" class="chip"><span
                                                     class="dot gray"></span> 本机暂无训练数据</span>
-                                            <span class="chip"
+                                            <span class="chip" title="姿态门用于筛选高光片段。模型训练进度单独显示。"
                                                 :class="{good: poseT.summary.gate && poseT.summary.gate.enable}"><span
                                                     class="dot"
                                                     :class="poseT.summary.gate && poseT.summary.gate.enable ? 'run' : 'warn'"></span>
                                                 {{ poseT.summary.gate && poseT.summary.gate.enable ? '姿态门已启用' : '姿态门未启用'
                                                 }}</span>
-                                            <span class="chip" :class="{good: poseLive.running}"><span class="dot"
+                                            <span v-if="learning.enabled" class="chip" :class="{good: poseLive.running}"><span class="dot"
+                                                    :class="poseLive.running ? 'run' : 'gray'"></span>
+                                                {{ poseLive.running ? '新片入池中' : '入池待机' }}</span>
+                                            <span v-else class="chip" :class="{good: poseLive.running}"><span class="dot"
                                                     :class="poseLive.running ? 'run' : 'warn'"></span> {{
                                                 poseLive.running ? '训练守护 · 运行中' : (poseLive.last_activity ? '训练守护 · 待机 · 上轮 ' + poseLive.last_activity : '训练守护 · 待机') }}</span>
                                             <button class="icobtn" title="刷新" aria-label="刷新训练数据" :disabled="poseRefreshing" @click="poseManualRefresh"><svg class="ic"
@@ -7041,6 +7094,132 @@
                                                 </svg></button>
                                         </div>
                                     </div>
+
+                                    <!-- 录制服务器可以只启用高光复判，训练和导入仍限本机。 -->
+                                    <section v-if="poseT.summary.secondary" class="card pose-secondary" aria-label="高光复判">
+                                        <div class="pose-learn-row">
+                                            <b>高光复判已启用</b>
+                                            <span>本次启动后检查 {{ poseT.summary.secondary.checked }} 窗，补留 {{ poseT.summary.secondary.kept }} 段</span>
+                                            <span v-if="poseT.summary.secondary.checked">动作复查平均每窗 {{ (poseT.summary.secondary.elapsed_ms / poseT.summary.secondary.checked / 1000).toFixed(1) }} 秒</span>
+                                            <span v-if="poseT.summary.secondary.fallback">{{ poseT.summary.secondary.fallback }} 窗证据不足或超时，沿用原判</span>
+                                        </div>
+                                        <div v-if="poseT.summary.secondary.focus_checked != null || poseT.summary.secondary.focus_rejected != null || poseT.summary.secondary.focus_profiles != null" class="pose-learn-row card-sub">
+                                            <b>高分复查</b>
+                                            <span v-if="poseT.summary.secondary.focus_checked != null">已复查 {{ poseT.summary.secondary.focus_checked }} 窗</span>
+                                            <span v-if="poseT.summary.secondary.focus_rejected != null">排除 {{ poseT.summary.secondary.focus_rejected }} 段</span>
+                                            <span v-if="poseT.summary.secondary.focus_profiles != null">已加载主播校准参数 {{ poseT.summary.secondary.focus_profiles }} 份</span>
+                                        </div>
+                                        <div v-if="poseT.summary.secondary.joint_enabled" class="pose-learn-row card-sub">
+                                            <b>肩胯和膝盖复判已启用</b>
+                                            <span>已检查 {{ poseT.summary.secondary.joint_checked }} 窗</span>
+                                            <span>骨骼不清晰，沿用原判 {{ poseT.summary.secondary.joint_unclear }} 窗</span>
+                                            <span>过滤疑似手势 {{ poseT.summary.secondary.joint_filtered }} 窗</span>
+                                        </div>
+                                        <div v-if="poseT.summary.secondary?.scan_clips != null" class="pose-learn-row card-sub">
+                                            <b>全片轻量扫描</b>
+                                            <span>本次启动后已扫描 {{ poseT.summary.secondary.scan_clips }} 片<template v-if="poseT.summary.secondary.scan_cached != null">，其中 {{ poseT.summary.secondary.scan_cached }} 片复用已有姿态特征</template></span>
+                                            <span v-if="poseT.summary.secondary.scan_added != null">持续舞蹈 · 补留或延长 {{ poseT.summary.secondary.scan_added }} 段</span>
+                                            <span v-if="poseT.summary.secondary.scan_rescued != null" title="只统计初筛没有选出高光、全片扫描后补留了片段的录像。">初筛补救 · 找回 {{ poseT.summary.secondary.scan_rescued }} 片</span>
+                                            <span v-if="poseT.summary.secondary.scan_skipped">扫描失败或超时 {{ poseT.summary.secondary.scan_skipped }} 片</span>
+                                        </div>
+                                        <div v-if="poseT.summary.secondary?.lowered != null" class="pose-learn-row card-sub">
+                                            <span title="通常为 50%。持续动作、邻窗和节拍可以降低门槛，清晰且静止的孤立窗口会提高门槛。">动态阈值 30%–56% · 调低 {{ poseT.summary.secondary.lowered }} 窗，调高 {{ poseT.summary.secondary.raised }} 窗，排除 {{ poseT.summary.secondary.rejected }} 段</span>
+                                            <span title="仅关联同场相邻录像。跨文件只补留当前录像的开头或结尾，各原片分别输出高光。">跨片段关联 · 片内接续 {{ poseT.summary.secondary.bridges }} 次，跨文件检查 {{ poseT.summary.secondary.boundaries }} 次，补留 {{ poseT.summary.secondary.linked }} 次</span>
+                                            <span>仅影响高光筛选，不改变模型或评测分数。</span>
+                                        </div>
+                                    </section>
+
+                                    <!-- 视频导入与疑难窗复核只在显式启用本机学习的实例显示。 -->
+                                    <div v-if="learnUI.error" class="studio-retry" role="alert">
+                                        {{ learnUI.error }}<button class="pill sm" :disabled="learnUI.busy" @click="fetchLearning()">重新加载</button>
+                                    </div>
+                                    <section v-if="learning.enabled" class="card pose-learn" aria-label="模型增量训练">
+                                        <div class="card-head">
+                                            <div class="card-title">模型增量训练
+                                                <span class="chip" role="status" :class="{good: learning.accepted && learning.parity_passed}">
+                                                    <span class="dot" :class="learning.state === 'error' ? 'err' : learnActive ? 'blue' : learning.accepted && learning.parity_passed ? 'run' : 'gray'"></span>
+                                                    {{ learnStage }}
+                                                </span>
+                                                <span class="mini" v-if="learning.updated_at">{{ poseTimeShort(learning.updated_at) }} 更新</span>
+                                                <span class="mini" v-if="!learnActive && learning.worker_state === 'watching'">正在监听新视频和复核标签</span>
+                                            </div>
+                                            <div class="pose-learn-row">
+                                                <input type="file" hidden ref="learnInput" accept=".ts,.mp4" aria-label="选择训练视频" @change="pickLearnVideo">
+                                                <button type="button" class="pill" @click="learnInput.click()" :disabled="learnUpload.busy || cryptoOn()"
+                                                    title="支持 TS 或 MP4 视频，至少 20 秒，最大 2 GiB">导入视频</button>
+                                                <button type="button" class="pill primary" :aria-expanded="learnUI.open" :disabled="!learnTotal || learnUI.saving"
+                                                    @click="learnUI.open = !learnUI.open">{{ learnUI.open ? '收起复核' : '复核疑难片段' }} · {{ learnTotal }}</button>
+                                            </div>
+                                        </div>
+                                        <div class="pose-learn-row">
+                                            <span>训练样本 <b>{{ learning.trained_samples == null ? '—' : learning.trained_samples.toLocaleString() }}</b> 窗</span>
+                                            <span>自动选入 <b>{{ learning.auto_count ?? 0 }}</b> 窗<template v-if="learning.auto_count && learning.auto_dance != null">（舞蹈 {{ learning.auto_dance }} · 非舞蹈 {{ learning.auto_count - learning.auto_dance }}）</template></span>
+                                            <span>已复核 <b>{{ learning.reviewed_count ?? 0 }}</b> 窗</span>
+                                            <span>待复核 <b>{{ learnTotal }}</b> 窗</span>
+                                        </div>
+                                        <div v-if="learning.trees_total" class="pose-learn-row card-sub">
+                                            <span v-if="learning.baseline_version">现用基线 {{ learning.baseline_version }}</span>
+                                            <span>候选模型已训练 {{ learning.trees_done }} / {{ learning.trees_total }} 棵树</span>
+                                            <progress v-if="learning.state === 'training'" :value="learning.trees_done" :max="learning.trees_total" aria-label="模型训练进度"></progress>
+                                        </div>
+                                        <div v-if="learning.worker_state === 'retry'" class="card-sub c-red" role="alert">上轮处理未完成，训练服务将在一分钟后重试。</div>
+                                        <div v-else-if="learning.worker_state === 'stopped'" class="card-sub c-red" role="alert">训练监听已停止，请重新打开 open_pose.cmd。</div>
+                                        <div v-else-if="learning.worker_state === 'unknown' && !learnActive" class="card-sub" role="status">暂时无法确认监听状态，请查看实时处理日志。</div>
+                                        <div v-if="learning.message" class="card-sub" :class="{'c-red':learning.state === 'error'}">{{ learning.message }}</div>
+                                        <div class="card-sub" v-if="cryptoOn()">视频导入仅支持本机普通连接。</div>
+                                        <div class="card-sub" v-else>支持 TS / MP4，时长至少 20 秒，最大 2 GiB。保留有效原片，仅清理不足 20 帧的碎片和满足保护条件的过期抽帧图片。</div>
+                                        <div v-if="learnUpload.message" class="pose-learn-row card-sub" role="status">
+                                            <span :class="{'c-red':learnUpload.failed}">{{ learnUpload.message }}</span>
+                                            <template v-if="learnUpload.busy">
+                                                <progress :value="learnUpload.percent" max="100" aria-label="视频导入进度"></progress>
+                                                <button type="button" class="pill sm" @click="cancelLearnUpload">取消导入</button>
+                                            </template>
+                                            <button v-else-if="learnUpload.failed && learnUpload.file" type="button" class="pill sm" @click="uploadLearnVideo(learnUpload.file)">重试导入</button>
+                                        </div>
+                                        <div v-if="learnScores" class="pose-learn-row pose-eval">
+                                            <b>{{ learning.state === 'done' ? '候选模型' : '现用基线' }} · 独立评测集</b>
+                                            <span v-for="(name, metric) in learnMetrics" :key="metric">
+                                                {{ name }} <b>{{ learnScore(learnScores, metric) }}</b>
+                                                <small v-if="learning.state === 'done' && learning.baseline">（基线 {{ learnScore(learning.baseline, metric) }}）</small>
+                                            </span>
+                                            <span v-if="learning.state === 'done'" class="tag" :class="learning.accepted && learning.parity_passed ? 'green' : 'orange'">
+                                                {{ !learning.accepted ? '未通过评测' : learning.parity_passed ? '评测与一致性校验通过' : '评测通过，待确认一致性' }} · 未替换现用模型
+                                            </span>
+                                        </div>
+                                        <div v-if="learnUI.open && learnItem" class="pose-learn-review" :key="learnKey">
+                                            <div class="pose-learn-row">
+                                                <b>{{ learnItem.clip }}</b>
+                                                <span>从第 {{ learnItem.sec + 1 }} 秒开始 · 舞蹈概率 {{ learnPercent(learnItem.prob) }}</span>
+                                                <div class="pose-learn-row pose-review-nav">
+                                                    <button type="button" class="pill sm" :disabled="learnUI.busy || learnUI.saving || !learnUI.offset" @click="fetchLearning(learnUI.offset - 1)">上一窗</button>
+                                                    <span>{{ learnUI.offset + 1 }} / {{ learnTotal }}</span>
+                                                    <button type="button" class="pill sm" :disabled="learnUI.busy || learnUI.saving || learnUI.offset + 1 >= learnTotal" @click="fetchLearning(learnUI.offset + 1)">下一窗</button>
+                                                </div>
+                                            </div>
+                                            <div class="studio-retry" role="alert" v-if="learnFrames.error">
+                                                该窗口的部分图片无法读取，请重试或切换到下一窗。
+                                                <button type="button" class="pill sm" @click="loadLearnFrames">重试预览</button>
+                                            </div>
+                                            <div v-else-if="!learnFrames.count" class="card-sub" role="status">正在读取预览帧…</div>
+                                            <div class="pose-review-frames" v-else :key="learnFrames.version">
+                                                <button type="button" v-for="n in learnFrames.count" :key="n" @click="poseOpenDetail({clip:learnItem.clip, sec:learnItem.sec+n-1})"
+                                                    :title="'查看第 ' + (learnItem.sec+n) + ' 秒的姿态数据'">
+                                                    <img :src="'/api/v1/pose_training/thumb?clip=' + encodeURIComponent(learnItem.clip) + '&idx=' + (learnItem.sec+n-1)"
+                                                        @load="learnFrames.loaded++" @error="learnFrames.error = true" alt="">
+                                                    第 {{ learnItem.sec + n }} 秒
+                                                </button>
+                                            </div>
+                                            <div class="pose-learn-row" role="group" aria-label="标记当前窗口">
+                                                <span>这段画面是</span>
+                                                <button v-for="(name, label) in learnLabels" type="button" class="pill pose-review-label" :key="label"
+                                                    :disabled="learnUI.saving" :aria-pressed="learnUI.label === label" @click="learnUI.label = label">{{ name }}</button>
+                                                <button type="button" class="pill primary pose-review-submit" @click="saveLearnReview"
+                                                    :disabled="!canSaveLearn">{{ learnUI.saving ? '正在保存…' : '保存并继续' }}</button>
+                                            </div>
+                                            <div class="card-sub">每窗最多 8 秒。点击任一帧查看详情，无法确定时可先跳到下一窗。</div>
+                                        </div>
+                                        <div v-if="learnUI.notice" class="card-sub" role="status">{{ learnUI.notice }}</div>
+                                    </section>
 
                                     <div class="statrow">
                                         <div class="stat-card"><span class="k">训练池</span><span class="v"><span
@@ -7320,7 +7499,7 @@
 
                                     <div class="studio-panel-tabs">
                                         <div class="studio-tabs" role="group" aria-label="训练数据">
-                                            <button type="button" v-for="(name,key) in {pool:'训练片池', sweep:'重定标', logs:'训练日志'}" :key="key"
+                                            <button type="button" v-for="(name,key) in {pool:'训练片池', sweep:'重定标', logs:'训练日志', cleanup:'图片清理'}" :key="key"
                                                 :aria-pressed="posePanel === key" @click="posePanel = key">{{ name }}</button>
                                         </div>
                                         <div class="pg-tools" style="display:flex; gap:8px; align-items:center;">
@@ -7332,6 +7511,9 @@
                                         </div>
                                     </div>
 
+                                    <x-console v-if="activeTab === 'pose_training' && posePanel === 'cleanup'" kind="pose_cleanup">
+                                        <div class="card" role="status">正在加载清理设置…</div>
+                                    </x-console>
                                             <div class="card studio-log-panel" v-show="posePanel === 'logs'">
                                             <div class="pose-term-head" v-if="poseLive.logs && poseLive.logs.length">
                                                 <span>训练日志 · 自动滚动到最新</span>
@@ -8358,7 +8540,7 @@
                         return Promise.reject(err);
                     }
                 }
-                if (!isLoginReq) Message.error(err.response?.data?.message || err.message || '网络错误');
+                if (!isLoginReq && !err.config?.posePolling) Message.error(err.response?.data?.message || err.message || '网络错误');
                 return Promise.reject(err);
             }
         );
@@ -11899,7 +12081,7 @@
                     if (poseRefreshing.value) return;
                     poseRefreshing.value = true;
                     try {
-                        await Promise.all([fetchPose(), fetchPoseLive()]);
+                        await Promise.all([fetchPose(), fetchPoseLive(), fetchLearning()]);
                     } finally {
                         setTimeout(() => { poseRefreshing.value = false; }, 450);
                     }
@@ -11999,15 +12181,173 @@
                         poseDetail.windows = d.windows || [];
                         poseDetail.spans = d.spans || [];
                         poseDetail.streamer = d.streamer || '';
-                        // 默认跳到第一个舞段中点，直奔有效画面
+                        // 人工复核从点击的那一秒打开，片池入口仍默认跳到首个舞段中点。
                         const dw = (d.windows || []).find(w => w.label === 'dance');
-                        if (dw && d.frames > 0) poseDetail.idx = Math.min(d.frames - 1, (dw.s + 4) * poseDetail.fps);
+                        const targetSec = c.sec ?? (dw ? dw.s + 4 : 0);
+                        if (d.frames > 0) poseDetail.idx = Math.min(d.frames - 1, Math.round(targetSec * poseDetail.fps));
                     } catch (e) {
                         if (requestId === poseDetailRequest) poseDetailError.value = true;
                     } finally {
                         if (requestId === poseDetailRequest) poseDetailLoading.value = false;
                     }
                 };
+                /* 增量训练和复核独立于录制入池。复核窗口以片名和起始秒共同标识，避免队列变化时误提交。 */
+                const localLearner = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+                const learning = ref({});
+                const learnUI = reactive({ open:false, busy:false, saving:false, offset:0, label:'', notice:'', error:'' });
+                const learnLabels = { dance:'舞蹈', gesture:'手势 / 轻晃', closeup:'近景', none:'无人', other:'其他' };
+                const learnStates = { idle:'等待新数据', selecting:'筛选样本', training:'训练中', evaluating:'独立评测中', done:'训练完成', error:'训练失败' };
+                const learnActive = computed(() => ['selecting','training','evaluating'].includes(learning.value.state));
+                const learnStage = computed(() => learning.value.stage || learnStates[learning.value.state] || learnStates.idle);
+                const learnTotal = computed(() => learning.value.total ?? learning.value.review_count ?? 0);
+                const learnPercent = value => Number.isFinite(value) ? (value * 100).toFixed(2) + '%' : '—';
+                const learnMetrics = { accuracy:'准确率', precision:'精确率', recall:'召回率', f1:'F1' };
+                const learnScores = computed(() => learning.value.f1 == null ? learning.value.baseline : learning.value);
+                const learnScore = (row, key) => key === 'f1' && row.f1 != null ? row.f1.toFixed(4) : learnPercent(row[key]);
+                const learnItem = computed(() => learning.value.items?.[0]);
+                const learnKey = computed(() => learnUI.open && learnItem.value ? JSON.stringify([learnItem.value.clip, learnItem.value.sec]) : '');
+                const learnFrames = reactive({ version:0, count:0, loaded:0, error:false });
+                const canSaveLearn = computed(() => learnKey.value && learnUI.label && !learnUI.saving && !learnUI.busy &&
+                    !learnUI.error && !learnFrames.error && learnFrames.count > 0 && learnFrames.loaded >= learnFrames.count);
+                const learnVisible = computed(() => localLearner && isLoggedIn.value && activeTab.value === 'pose_training' && isPageVisible.value);
+                let learnRequest, frameRequest, learnTimer;
+                const fetchLearning = async (offset = learnUI.offset) => {
+                    if (!learnVisible.value || learnUI.saving || learnUI.busy) return;
+                    learnUI.busy = true;
+                    const controller = learnRequest = new AbortController();
+                    try {
+                        const { data } = await api.get('/pose_training/learning', {
+                            params: { offset, limit:1 }, signal:controller.signal, posePolling:true
+                        });
+                        if (controller.signal.aborted) return;
+                        learnUI.error = '';
+                        const changed = learning.value.enabled && data?.updated_at && data.updated_at !== learning.value.updated_at;
+                        learning.value = data || {};
+                        if (changed && ['done','idle','error'].includes(data.state)) fetchPose();
+                        learnUI.offset = learnTotal.value ? offset : 0;
+                        if (!learnTotal.value) learnUI.open = false;
+                        else if (offset >= learnTotal.value) {
+                            // 另一窗口已复核，或上一轮提交移除了队尾。
+                            learnUI.offset = learnTotal.value - 1;
+                            nextTick(() => fetchLearning());
+                        }
+                    } catch (e) {
+                        if (!controller.signal.aborted && ![403,404].includes(e.response?.status)) learnUI.error = '训练状态读取失败，请检查本机服务。';
+                    } finally {
+                        if (controller === learnRequest) learnUI.busy = false;
+                    }
+                };
+                const loadLearnFrames = async () => {
+                    frameRequest?.abort();
+                    Object.assign(learnFrames, { count:0, loaded:0, error:false, version:learnFrames.version + 1 });
+                    if (!learnKey.value || !learnVisible.value) return;
+                    const controller = frameRequest = new AbortController();
+                    const { clip, sec } = learnItem.value;
+                    try {
+                        // 末窗可能不足 8 秒，thumb 的越界回落会重复尾帧，先按实际帧数截断。
+                        const { data } = await api.get('/pose_training/clip', {
+                            params:{clip}, signal:controller.signal, posePolling:true
+                        });
+                        if (controller.signal.aborted) return;
+                        learnFrames.count = Math.min(8, data.frames - sec);
+                        learnFrames.error = !(learnFrames.count > 0) || data.fps !== 1;
+                    } catch {
+                        if (!controller.signal.aborted) learnFrames.error = true;
+                    }
+                };
+                watch(learnKey, () => {
+                    learnUI.label = '';
+                    loadLearnFrames();
+                });
+                const saveLearnReview = async () => {
+                    if (!canSaveLearn.value) return;
+                    learnUI.saving = true;
+                    const { clip, sec } = learnItem.value;
+                    try {
+                        const { data } = await api.post('/pose_training/learning', {clip, sec, label:learnUI.label});
+                        if (!data?.saved) throw new Error('review not saved');
+                        learnUI.notice = '已保存本窗标签，系统会自动处理新增样本。';
+                        learnUI.label = '';
+                    } catch (e) {
+                        learnUI.notice = e.response?.status === 409 ? '复核队列已更新，请核对当前画面。' : '保存未确认，请检查复核队列后重试。';
+                    } finally {
+                        learnUI.saving = false;
+                        await fetchLearning();
+                    }
+                };
+
+                // 导入为同源二进制传输，不通过仅处理 JSON 的加密拦截器。
+                const learnInput = ref(null);
+                const learnUpload = reactive({ file:null, busy:false, percent:0, failed:false, message:'' });
+                let learnXHR;
+                const cancelLearnUpload = () => learnXHR?.abort();
+                const pickLearnVideo = event => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    if (file) uploadLearnVideo(file);
+                };
+                const uploadLearnVideo = file => {
+                    if (learnUpload.busy || !learning.value.enabled || !localLearner || cryptoOn()) return;
+                    const type = /\.(ts|mp4)$/i.exec(file.name)?.[1].toLowerCase();
+                    const token = localStorage.getItem('upload_system_token');
+                    if (!token || !type || !file.size || file.size > 2 * 1024 ** 3) {
+                        Object.assign(learnUpload, { file:null, failed:true, message:!token ? '请重新登录后导入。' : '请选择非空 TS 或 MP4 视频，大小不能超过 2 GiB。' });
+                        return;
+                    }
+                    Object.assign(learnUpload, { file, busy:true, percent:0, failed:false, message:'正在导入 ' + file.name });
+                    const xhr = learnXHR = new XMLHttpRequest();
+                    const finish = (message, failed = false) => {
+                        if (xhr !== learnXHR) return;
+                        learnXHR = null;
+                        Object.assign(learnUpload, { busy:false, message, failed, file:failed ? file : null });
+                    };
+                    xhr.open('POST', new URL('/api/v1/pose_training/import', location.origin));
+                    xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+                    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                    xhr.setRequestHeader('X-Video-Type', type);
+                    xhr.responseType = 'json';
+                    xhr.timeout = 30 * 60 * 1000;
+                    xhr.upload.onprogress = event => {
+                        const percent = Math.min(100, Math.floor(100 * event.loaded / file.size));
+                        learnUpload.percent = percent;
+                        learnUpload.message = percent < 100 ? '正在导入 ' + file.name + ' · ' + percent + '%' : '正在校验视频…';
+                    };
+                    xhr.onload = () => {
+                        if (xhr.status >= 200 && xhr.status < 300 && xhr.response?.data?.queued) {
+                            finish(file.name + ' 已加入处理队列，请在训练日志中查看入池进度。');
+                            fetchLearning();
+                        } else {
+                            finish(xhr.status === 401 ? '登录已过期，请重新登录。' : xhr.response?.message || '导入失败，请检查视频格式、时长与大小。', true);
+                        }
+                    };
+                    xhr.onerror = () => finish('导入中断，请检查本机服务。', true);
+                    xhr.ontimeout = () => finish('导入超时，请查看训练日志后重试。', true);
+                    xhr.onabort = () => finish('已取消导入。');
+                    xhr.send(file);
+                };
+                const stopLearnPoll = () => {
+                    clearInterval(learnTimer);
+                    learnRequest?.abort();
+                    frameRequest?.abort();
+                    learnUI.busy = false;
+                };
+                watch(learnVisible, visible => {
+                    stopLearnPoll();
+                    if (!visible) return;
+                    fetchLearning();
+                    if (learnKey.value && !learnFrames.count) loadLearnFrames();
+                    learnTimer = setInterval(() => {
+                        if (learning.value.enabled || learnUI.error) fetchLearning();
+                    }, 4000);
+                });
+                watch(isLoggedIn, logged => {
+                    if (logged) return;
+                    cancelLearnUpload();
+                    learning.value = {};
+                    Object.assign(learnUpload, { file:null, message:'', failed:false });
+                    Object.assign(learnUI, { open:false, offset:0, label:'', notice:'', error:'' });
+                });
+                onUnmounted(() => { stopLearnPoll(); cancelLearnUpload(); });
                 /* 帧序号 → 秒序号（特征按秒采样，fps=1 时两者一致） */
                 const poseSecIdx = computed(() => Math.floor(poseDetail.idx / (poseDetail.fps || 1)));
                 const poseSecData = computed(() => {
@@ -12754,6 +13094,9 @@
                     extFilter, extAdding, extUrlField, extStatus, extRoomHref, toggleExtAdd, confirmRecorderControl,
                     extBusy, isSavingStreamers, streamersLoading, extListError, toggleExtMonitor,
                     posePanel, posePoolLoading, posePoolError, fetchPoseClips, poseDetailLoading, poseDetailError,
+                    learning, learnUI, learnActive, learnStage, learnTotal, learnPercent, learnMetrics, learnScores, learnScore,
+                    learnItem, learnKey, learnFrames, learnLabels,
+                    canSaveLearn, fetchLearning, loadLearnFrames, saveLearnReview, learnInput, learnUpload, pickLearnVideo, uploadLearnVideo, cancelLearnUpload,
                     poseT, poseRefreshing, poseManualRefresh, posePageNum, onPosePage, poseDancePct, poseSearchDebounced,
                     poseLive, fetchPoseLive, poseLiveNow, poseStages, poseCart, poseQueueChips, logTerm, poolFlash, recalibFlash, skipGhost, poseApplying, poseAutoApplyOn, poseApplyBest, poseToggleAutoApply, poseDetailShow, poseDetail, poseOpenDetail, poseSecIdx, poseSecData,
                     poseSkel, poseSkelIdle, cartEl, infoFlash, poseGuard, poseSweepNear, poseClipStreamerName, poseTimeShort,

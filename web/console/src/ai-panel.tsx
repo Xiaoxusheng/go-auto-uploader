@@ -21,7 +21,7 @@ import { RadixSelect, RadixSwitch } from './radix-controls'
 
 type AxiosLike = {
   get: (url: string, cfg?: Record<string, unknown>) => Promise<{ data?: unknown }>
-  post: (url: string, data?: unknown) => Promise<{ data?: unknown }>
+  post: (url: string, data?: unknown, cfg?: Record<string, unknown>) => Promise<{ data?: unknown }>
   put: (url: string, data?: unknown) => Promise<{ data?: unknown }>
   patch: (url: string, data?: unknown) => Promise<{ data?: unknown }>
   delete: (url: string) => Promise<{ data?: unknown }>
