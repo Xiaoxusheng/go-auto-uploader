@@ -70,6 +70,16 @@ uploader.exe~
 uploader_linux
 uploader_linux_deploy
 *.py
+!/scripts/train_pose_head.py
+!/scripts/train_pose_kpt17.py
+!/scripts/learn_pose.py
+!/scripts/test_learn_pose.py
+!/scripts/pose_local_worker.py
+!/scripts/test_pose_local_worker.py
+!/scripts/prepare_pose_release.py
+!/scripts/test_prepare_pose_release.py
+!/scripts/pose_local_release.py
+!/scripts/test_pose_local_release.py
 
 # =========================
 # 本地备份与临时目录（含 cookies 等敏感信息，禁止入库）
