@@ -2,12 +2,14 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -63,6 +65,7 @@ type Server struct {
 	cachedFFMem  int64
 	sysStatsMu   sync.RWMutex
 	maxKeyPoolSz int
+	poseCleanup  poseCleanupManager
 }
 
 // New 创建服务。
@@ -115,7 +118,9 @@ func (s *Server) Start(port int) error {
 	s.authSessions.Init(filepath.Join(app.AppCfg().DataDirPath(), sessionsFileName), app.DashUser, app.DashPass)
 
 	restoreQueueCounts()
-	app.SetRunning(true)
+	// 更新时可显式延续暂停，避免控制台尚未可用就恢复上传和源片清理。
+	// 内置录制仍按自己的名单启动，用户可从控制台恢复队列。
+	app.SetRunning(os.Getenv("UPLOADER_START_PAUSED") != "1")
 	app.SetStartTime(time.Now())
 
 	mux := http.NewServeMux()
@@ -125,8 +130,15 @@ func (s *Server) Start(port int) error {
 	go wsBroadcastLoop()
 	go logCollector()
 	go s.wsDashboardBroadcaster()
+	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
+	defer stopCleanup()
+	go s.poseCleanup.loop(cleanupCtx)
 
 	addr := fmt.Sprintf(":%d", port)
+	localTraining := strings.TrimSpace(os.Getenv("POSE_LEARN_ROOT")) != ""
+	if localTraining {
+		addr = fmt.Sprintf("127.0.0.1:%d", port)
+	}
 	if webTLS != nil {
 		srv := &http.Server{
 			Addr: addr, Handler: s.Middleware(mux), TLSConfig: webTLS,
@@ -136,8 +148,10 @@ func (s *Server) Start(port int) error {
 		return srv.ListenAndServeTLS("", "")
 	}
 	log.Printf("[WEB] 🖥️ 控制台已就绪，本机访问: http://127.0.0.1:%d", port)
-	for _, ip := range lanIPv4s() {
-		log.Printf("[WEB] 🌐 局域网访问: http://%s:%d", ip, port)
+	if !localTraining {
+		for _, ip := range lanIPv4s() {
+			log.Printf("[WEB] 🌐 局域网访问: http://%s:%d", ip, port)
+		}
 	}
 	return http.ListenAndServe(addr, s.Middleware(mux))
 }
@@ -194,11 +208,14 @@ func (s *Server) Register(mux *http.ServeMux) {
 		HighlightLive: s.handleHighlightLive, HighlightThumb: s.handleHighlightThumb,
 		PoseTrainingSummary: s.handlePoseTrainingSummary, PoseTrainingClips: s.handlePoseTrainingClips, PoseTrainingThumb: s.handlePoseTrainingThumb,
 		PoseTrainingLive: s.handlePoseTrainingLive, PoseTrainingClip: s.handlePoseTrainingClip, PoseTrainingApplyBest: s.handlePoseTrainingApplyBest, PoseTrainingAutoApply: s.handlePoseTrainingAutoApply,
+		PoseCleanup: s.handlePoseCleanup, PoseCleanupPreview: s.handlePoseCleanupPreview,
 		RecorderStatus: s.handleRecorderStatus, RecorderControl: s.handleRecorderControl, RecorderLogs: s.handleRecorderLogs,
 		WebSocket: s.handleWebSocket,
 		Vendor:    s.vendor,
 		Extra:     s.extra,
 	})
+	mux.HandleFunc("/api/v1/pose_training/learning", s.handlePoseLearning)
+	mux.HandleFunc("/api/v1/pose_training/import", s.handlePoseImport)
 	s.registerAIRoutes(mux)
 }
 

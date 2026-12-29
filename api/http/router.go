@@ -36,6 +36,8 @@ type Routes struct {
 	PoseTrainingClip      http.HandlerFunc
 	PoseTrainingApplyBest http.HandlerFunc
 	PoseTrainingAutoApply http.HandlerFunc
+	PoseCleanup           http.HandlerFunc
+	PoseCleanupPreview    http.HandlerFunc
 
 	CtlStart, CtlPause, CtlStop, CtlRelogin, CtlRescan http.HandlerFunc
 	CtlClearFail, CtlRetryFail, CtlClearSuccess        http.HandlerFunc
@@ -91,6 +93,8 @@ func Register(mux *http.ServeMux, r Routes) {
 	mux.HandleFunc("/api/v1/pose_training/clip", r.PoseTrainingClip)
 	mux.HandleFunc("/api/v1/pose_training/apply_best", r.PoseTrainingApplyBest)
 	mux.HandleFunc("/api/v1/pose_training/auto_apply", r.PoseTrainingAutoApply)
+	mux.HandleFunc("/api/v1/pose_training/cleanup", r.PoseCleanup)
+	mux.HandleFunc("/api/v1/pose_training/cleanup/preview", r.PoseCleanupPreview)
 	mux.HandleFunc("/ws/live", r.WebSocket)
 	if r.Extra != nil {
 		r.Extra(mux)

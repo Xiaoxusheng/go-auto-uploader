@@ -115,7 +115,8 @@ func TestPoseRecentDone(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "review_ingest_test.log"), []byte(log), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := poseRecentDone(5)
+	lines, _ := poseTrainingLogs(800, true)
+	got := poseRecentDone(lines, 5)
 	// 跳过行不算完成；同片重复入池去重取最新；顺序为最新在前
 	if len(got) != 2 {
 		t.Fatalf("应解析出 2 个已完成片, got %d: %v", len(got), got)
@@ -126,7 +127,7 @@ func TestPoseRecentDone(t *testing.T) {
 	if got[0]["streamer"] != "爱喝旺仔" || got[1]["streamer"] != "雪梨汁" {
 		t.Errorf("主播名解析不符: %v", got)
 	}
-	if len(poseRecentDone(1)) != 1 {
+	if len(poseRecentDone(lines, 1)) != 1 {
 		t.Errorf("n=1 应截断为 1")
 	}
 }
@@ -143,7 +144,8 @@ func TestPoseRecentSkipped(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "review_ingest_test.log"), []byte(log), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := poseRecentSkipped(5)
+	lines, _ := poseTrainingLogs(800, true)
+	got := poseRecentSkipped(lines, 5)
 	if len(got) != 2 {
 		t.Fatalf("应解析出 2 个跳过片, got %d: %v", len(got), got)
 	}

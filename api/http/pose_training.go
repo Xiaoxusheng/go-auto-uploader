@@ -5,8 +5,10 @@ package httpapi
 // 根目录可用环境变量 POSE_TRAIN_ROOT 覆盖（默认 D:/upload/_diag/train）。
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -31,18 +33,6 @@ var poseTrainRoot = func() string {
 }()
 
 var (
-	poseFeatCountMu    sync.Mutex
-	poseFeatCountCache struct {
-		modTime time.Time
-		size    int64
-		n       int
-	}
-	poseFeatDataMu sync.Mutex
-	poseFeatData   struct {
-		modTime time.Time
-		size    int64
-		data    map[string]json.RawMessage // clip → {fps, feats}
-	}
 	poseClipsMu    sync.Mutex
 	poseClipsCache struct {
 		modTime time.Time
@@ -126,7 +116,8 @@ func poseReadClips() ([]poseClip, error) {
 				c.Other += e - s
 			}
 		}
-		if _, err := os.Stat(filepath.Join(framesRoot, r.Clip)); err == nil {
+		// 清理过的帧目录仍可存在，按 1 fps 抽帧的首张图片判断是否有缩略图。
+		if st, err := os.Stat(filepath.Join(framesRoot, r.Clip, "f_0001.jpg")); err == nil && st.Mode().IsRegular() {
 			c.Thumb = true
 		}
 		clips = append(clips, c)
@@ -197,7 +188,8 @@ func poseQueueHead(dl string, configured map[string]bool, n int) (int, []map[str
 		if err != nil || info.IsDir() {
 			return nil
 		}
-		if !strings.HasSuffix(strings.ToLower(info.Name()), ".ts") || strings.Contains(info.Name(), "高光") {
+		importMP4 := filepath.Dir(p) == filepath.Join(dl, "imports") && strings.EqualFold(filepath.Ext(p), ".mp4")
+		if (!strings.EqualFold(filepath.Ext(p), ".ts") && !importMP4) || strings.Contains(p, "高光") {
 			return nil
 		}
 		clip := strings.TrimSuffix(info.Name(), filepath.Ext(info.Name()))
@@ -219,30 +211,6 @@ func poseQueueHead(dl string, configured map[string]bool, n int) (int, []map[str
 	return remaining, head
 }
 
-// poseCountFeatures 姿态特征 JSON 键数（文件大，按 mtime 缓存计数结果）。
-func poseCountFeatures() int {
-	path := filepath.Join(poseTrainRoot, "pose_features_go.json") // 与 review-ingest -pose-out 同路径
-	st, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	poseFeatCountMu.Lock()
-	defer poseFeatCountMu.Unlock()
-	if poseFeatCountCache.n > 0 && st.ModTime().Equal(poseFeatCountCache.modTime) && st.Size() == poseFeatCountCache.size {
-		return poseFeatCountCache.n
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0
-	}
-	var m map[string]json.RawMessage
-	if json.Unmarshal(b, &m) != nil {
-		return 0
-	}
-	poseFeatCountCache.modTime, poseFeatCountCache.size, poseFeatCountCache.n = st.ModTime(), st.Size(), len(m)
-	return len(m)
-}
-
 func poseCountGold() int {
 	b, err := os.ReadFile(filepath.Join(poseTrainRoot, "_pose_pilot", "gold_review.json"))
 	if err != nil {
@@ -255,35 +223,94 @@ func poseCountGold() int {
 	return len(m)
 }
 
-// poseTailLogs 取最新两份训练日志的尾部（入池/夜训活动）。
-func poseTailLogs(n int) []string {
-	matches, _ := filepath.Glob(filepath.Join(poseTrainRoot, "*ingest*.log"))
-	nightly, _ := filepath.Glob(filepath.Join(poseTrainRoot, "nightly_train*.log"))
-	matches = append(matches, nightly...)
-	sort.Slice(matches, func(i, j int) bool {
-		fi, _ := os.Stat(matches[i])
-		fj, _ := os.Stat(matches[j])
-		return fi.ModTime().After(fj.ModTime())
-	})
-	if len(matches) > 2 {
-		matches = matches[:2]
+const poseLogTailBytes = 256 << 10
+
+// 只读文件尾部，跳过读取边界上的残行。末行可能还没写入换行符，保留给实时卡。
+func poseReadLogTail(path string, n int) ([]string, error) {
+	if n <= 0 {
+		return nil, nil
 	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := st.Size()
+	off := max(int64(0), size-poseLogTailBytes)
+	buf := make([]byte, size-off)
+	read, err := f.ReadAt(buf, off)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	buf = buf[:read]
+	if off > 0 {
+		_, buf, _ = bytes.Cut(buf, []byte{'\n'})
+	}
+	buf = bytes.TrimRight(buf, "\n")
+	if len(buf) == 0 {
+		return nil, nil
+	}
+	// 先找最后 n 行再拆分，避免大量短行导致临时切片过大。
+	start := len(buf)
+	for i := 0; i < n; i++ {
+		start = bytes.LastIndexByte(buf[:start], '\n')
+		if start < 0 {
+			break
+		}
+	}
+	return strings.Split(string(buf[start+1:]), "\n"), nil
+}
+
+// 总览展示最新两份入池/夜训日志；实时卡还包括小时任务，只取最新一份。
+// 实时卡的入池活动时间仍只看 ingest 和小时任务，不因夜训更新而误报。
+func poseTrainingLogs(n int, live bool) ([]string, time.Time) {
+	entries, _ := os.ReadDir(poseTrainRoot)
+	var files []os.FileInfo
+	var newest time.Time
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		ingest := strings.Contains(name, "ingest") || (live && name == "autotrain_hourly.log")
+		if !ingest && !strings.HasPrefix(name, "nightly_train") {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(poseTrainRoot, name))
+		if err != nil || !fi.Mode().IsRegular() {
+			continue // 枚举后可能已轮换或删除
+		}
+		files = append(files, fi)
+		if ingest && fi.ModTime().After(newest) {
+			newest = fi.ModTime()
+		}
+	}
+	sort.SliceStable(files, func(i, j int) bool {
+		return files[i].ModTime().After(files[j].ModTime())
+	})
 	out := []string{}
-	for _, p := range matches {
-		b, err := os.ReadFile(p)
+	count := 0
+	for _, fi := range files {
+		lines, err := poseReadLogTail(filepath.Join(poseTrainRoot, fi.Name()), n)
 		if err != nil {
 			continue
 		}
-		lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-		if len(lines) > n {
-			lines = lines[len(lines)-n:]
+		for _, line := range lines {
+			if live {
+				line = strings.TrimSpace(line)
+			}
+			out = append(out, fi.Name()+" │ "+line)
 		}
-		base := filepath.Base(p)
-		for _, l := range lines {
-			out = append(out, base+" │ "+l)
+		count++
+		if live || count == 2 {
+			break
 		}
 	}
-	return out
+	return out, newest
 }
 
 // handlePoseTrainingSummary 训练进度总览（进度卡 + 重定标结果 + 门参数）。
@@ -300,14 +327,20 @@ func (s *Server) handlePoseTrainingSummary(w http.ResponseWriter, r *http.Reques
 	if !trainReady {
 		diskPath = "."
 	}
+	logs, _ := poseTrainingLogs(30, false)
+	gate := app.EffectivePoseGate(app.AppCfg().Builtin.HighlightPoseGate)
 	summary := map[string]any{
 		"pool":         len(clips),
 		"features":     poseCountFeatures(),
 		"gold_clips":   poseCountGold(),
 		"train_ready":  trainReady,
-		"gate":         app.AppCfg().Builtin.HighlightPoseGate,
+		"gate":         gate,
+		"secondary":    nil, // 页面合并快照，关闭后也要清空上次状态。
 		"disk_free_gb": float64(getDiskFreeSpaceStd(diskPath)) / 1073741824,
-		"logs":         poseTailLogs(30),
+		"logs":         logs,
+	}
+	if gate != nil && gate.Enable && gate.HeadFilterEnable && pose.SecondaryEnabled() {
+		summary["secondary"] = pose.SecondarySnapshot()
 	}
 	if b, err := os.ReadFile(filepath.Join(poseTrainRoot, "autogold_result.json")); err == nil {
 		var sweep map[string]any
@@ -387,70 +420,9 @@ func (s *Server) handlePoseTrainingThumb(w http.ResponseWriter, r *http.Request)
 	http.ServeFile(w, r, target)
 }
 
-// poseFeatDataMap 特征全量缓存（20MB 级文件，mtime+size 变化才重新解析）。
-func poseFeatDataMap() (map[string]json.RawMessage, error) {
-	path := filepath.Join(poseTrainRoot, "pose_features_go.json")
-	st, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]json.RawMessage{}, nil
-		}
-		return nil, err
-	}
-	poseFeatDataMu.Lock()
-	defer poseFeatDataMu.Unlock()
-	if poseFeatData.data != nil && st.ModTime().Equal(poseFeatData.modTime) && st.Size() == poseFeatData.size {
-		return poseFeatData.data, nil
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]json.RawMessage
-	if json.Unmarshal(b, &m) != nil {
-		return nil, err
-	}
-	poseFeatData.modTime, poseFeatData.size, poseFeatData.data = st.ModTime(), st.Size(), m
-	return m, nil
-}
-
-// poseLogTail 读最新训练日志尾部行（含文件名前缀），供实时过程卡展示。
-func poseLogTail(n int) []string {
-	matches, _ := filepath.Glob(filepath.Join(poseTrainRoot, "*ingest*.log"))
-	nightly, _ := filepath.Glob(filepath.Join(poseTrainRoot, "nightly_train*.log"))
-	hourly, _ := filepath.Glob(filepath.Join(poseTrainRoot, "autotrain_hourly.log"))
-	matches = append(matches, nightly...)
-	matches = append(matches, hourly...)
-	sort.Slice(matches, func(i, j int) bool {
-		fi, _ := os.Stat(matches[i])
-		fj, _ := os.Stat(matches[j])
-		return fi.ModTime().After(fj.ModTime())
-	})
-	if len(matches) > 1 {
-		matches = matches[:1]
-	}
-	out := []string{}
-	for _, p := range matches {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
-		if len(lines) > n {
-			lines = lines[len(lines)-n:]
-		}
-		base := filepath.Base(p)
-		for _, l := range lines {
-			out = append(out, base+" │ "+strings.TrimSpace(l))
-		}
-	}
-	return out
-}
-
 // poseRecentDone 解析日志尾部最近 n 个已完成片（[i/n] 完成行，倒序去重），
 // 供驾驶舱「已入池」缩略图列展示。
-func poseRecentDone(n int) []map[string]any {
-	lines := poseLogTail(800)
+func poseRecentDone(lines []string, n int) []map[string]any {
 	seen := map[string]bool{}
 	out := []map[string]any{}
 	for i := len(lines) - 1; i >= 0 && len(out) < n; i-- {
@@ -463,7 +435,7 @@ func poseRecentDone(n int) []map[string]any {
 		if b <= 0 {
 			continue
 		}
-		rest := l[a+b+2:]
+		rest := strings.TrimSpace(l[a+b+1:])
 		if !strings.Contains(rest, "帧 / ") && !strings.Contains(rest, "秒特征") {
 			continue
 		}
@@ -486,8 +458,7 @@ func poseRecentDone(n int) []map[string]any {
 
 // poseRecentSkipped 解析日志尾部最近 n 个「帧不足，跳过」片（含帧数），
 // 供驾驶舱跳过走向动画与跳过列表展示。
-func poseRecentSkipped(n int) []map[string]any {
-	lines := poseLogTail(800)
+func poseRecentSkipped(lines []string, n int) []map[string]any {
 	seen := map[string]bool{}
 	out := []map[string]any{}
 	mark := "帧不足，跳过 "
@@ -706,23 +677,14 @@ func (s *Server) handlePoseTrainingAutoApply(w http.ResponseWriter, r *http.Requ
 
 // handlePoseTrainingLive 实时过程：管线阶段 / 最近处理片 / 队列余量 / 日志尾。
 func (s *Server) handlePoseTrainingLive(w http.ResponseWriter, r *http.Request) {
-	logs := poseLogTail(14)
-	parseLines := poseLogTail(800) // last_done 解析用更深的历史
+	parseLines, newest := poseTrainingLogs(800, true)
+	logs := parseLines[max(0, len(parseLines)-14):]
 	// 正在处理片：frames 最新目录（供驾驶舱展示；停止后目录年龄不再冒充运行）
 	curClip, curMt, curFrames := poseCurrentClip()
 	// 运行判定：训练日志 2 分钟内有写入（手动/连续两个入口都会写日志）
 	running := false
 	stage := "idle"
-	matches, _ := filepath.Glob(filepath.Join(poseTrainRoot, "*ingest*.log"))
-	hourly, _ := filepath.Glob(filepath.Join(poseTrainRoot, "autotrain_hourly.log"))
-	matches = append(matches, hourly...)
-	newest := time.Time{}
-	for _, p := range matches {
-		if fi, err := os.Stat(p); err == nil && fi.ModTime().After(newest) {
-			newest = fi.ModTime()
-		}
-	}
-	if !newest.IsZero() && time.Since(newest) < 120*time.Second {
+	if !newest.IsZero() && time.Since(newest) < 120*time.Second && !(len(logs) > 0 && strings.HasSuffix(logs[len(logs)-1], "本轮入池结束")) {
 		running = true
 		stage = "ingest"
 	}
@@ -735,7 +697,7 @@ func (s *Server) handlePoseTrainingLive(w http.ResponseWriter, r *http.Request) 
 			lastActivity = newest.Format("01-02 15:04")
 		}
 	}
-	// 最近一片：解析日志尾部的 [i/n] 行（200 行深度，兼容守护多轮日志）
+	// 展示、最近完成和跳过记录共用本次读取的 800 行日志。
 	lastDone := map[string]any{}
 	for i := len(parseLines) - 1; i >= 0; i-- {
 		l := parseLines[i]
@@ -745,7 +707,7 @@ func (s *Server) handlePoseTrainingLive(w http.ResponseWriter, r *http.Request) 
 				if k := strings.Index(idxStr, "/"); k > 0 {
 					idx, e1 := strconv.Atoi(idxStr[:k])
 					total, e2 := strconv.Atoi(idxStr[k+1:])
-					rest := l[a+b+2:]
+					rest := strings.TrimSpace(l[a+b+1:])
 					if e1 == nil && e2 == nil && (strings.Contains(rest, "帧 / ") || strings.Contains(rest, "秒特征")) {
 						parts := strings.SplitN(rest, ":", 2)
 						lastDone = map[string]any{"idx": idx, "total": total, "clip": strings.TrimSpace(parts[0])}
@@ -783,7 +745,7 @@ func (s *Server) handlePoseTrainingLive(w http.ResponseWriter, r *http.Request) 
 	s.sendJSONSuccess(w, r, map[string]any{
 		"running": running, "stage": stage,
 		"last_done": lastDone, "current": current, "logs": logs,
-		"recent_done": poseRecentDone(5), "recent_skipped": poseRecentSkipped(5),
+		"recent_done": poseRecentDone(parseLines, 5), "recent_skipped": poseRecentSkipped(parseLines, 5),
 		"last_activity": lastActivity, "apply_state": applyState,
 		"pool": len(clips), "features": poseCountFeatures(),
 		"queue_remaining": remaining, "queue_head": queueHead,
@@ -815,40 +777,38 @@ func (s *Server) handlePoseTrainingClip(w http.ResponseWriter, r *http.Request) 
 	}
 	// 每秒姿态特征 + 8s 窗判定（走 internal/pose 的同一判定函数，
 	// 保证页面标签与 review-ingest 落盘的 spans 口径一致）
-	if feats, err := poseFeatDataMap(); err == nil {
-		if raw, ok := feats[clip]; ok {
-			var e struct {
-				FPS   int          `json:"fps"`
-				Feats [][5]float64 `json:"feats"`
-			}
-			if json.Unmarshal(raw, &e) == nil {
-				wins := make([]map[string]any, 0, len(e.Feats)/8+1)
-				for st := 0; st < len(e.Feats); st += 8 {
-					en := st + 8
-					if en > len(e.Feats) {
-						en = len(e.Feats)
-					}
-					win := make([]pose.FrameFeatures, en-st)
-					for i, f := range e.Feats[st:en] {
-						win[i] = pose.FrameFeatures{
-							Detected: f[4] == 1,
-							VisRatio: f[0],
-							FaceFrac: f[1],
-							ExtH:     f[2],
-							Aspect:   f[3],
-						}
-					}
-					ws := pose.AggregateWindow(win, pose.PrelabelDetMin, pose.PrelabelVisMin, pose.PrelabelFaceMax)
-					wins = append(wins, map[string]any{
-						"s": st, "det": ws.DetRate,
-						"vis": ws.VisMean, "face": ws.FaceMean,
-						"ext": ws.ExtMean, "label": ws.Label,
-					})
+	if _, raw, err := poseFeatureData(clip); err == nil && raw != nil {
+		var e struct {
+			FPS   int          `json:"fps"`
+			Feats [][5]float64 `json:"feats"`
+		}
+		if json.Unmarshal(raw, &e) == nil {
+			wins := make([]map[string]any, 0, len(e.Feats)/8+1)
+			for st := 0; st < len(e.Feats); st += 8 {
+				en := st + 8
+				if en > len(e.Feats) {
+					en = len(e.Feats)
 				}
-				resp["fps"] = e.FPS
-				resp["feats"] = e.Feats
-				resp["windows"] = wins
+				win := make([]pose.FrameFeatures, en-st)
+				for i, f := range e.Feats[st:en] {
+					win[i] = pose.FrameFeatures{
+						Detected: f[4] == 1,
+						VisRatio: f[0],
+						FaceFrac: f[1],
+						ExtH:     f[2],
+						Aspect:   f[3],
+					}
+				}
+				ws := pose.AggregateWindow(win, pose.PrelabelDetMin, pose.PrelabelVisMin, pose.PrelabelFaceMax)
+				wins = append(wins, map[string]any{
+					"s": st, "det": ws.DetRate,
+					"vis": ws.VisMean, "face": ws.FaceMean,
+					"ext": ws.ExtMean, "label": ws.Label,
+				})
 			}
+			resp["fps"] = e.FPS
+			resp["feats"] = e.Feats
+			resp["windows"] = wins
 		}
 	}
 	// 帧文件数
@@ -889,15 +849,16 @@ var (
 func poseQueueInfoAsync(configured map[string]bool) (int, []map[string]any) {
 	poseQueueMu.Lock()
 	defer poseQueueMu.Unlock()
-	if time.Since(poseQueueCache.at) < 5*time.Minute {
+	ttl := 5 * time.Minute
+	if os.Getenv("POSE_LEARN_ROOT") != "" {
+		ttl = 5 * time.Second
+	}
+	if time.Since(poseQueueCache.at) < ttl {
 		return poseQueueCache.remaining, poseQueueCache.head
 	}
 	if !poseQueueCache.refreshing {
 		poseQueueCache.refreshing = true
-		dl := os.Getenv("DOWNLOADS_ROOT")
-		if dl == "" {
-			dl = "D:/upload/downloads"
-		}
+		dl := poseDownloadsRoot()
 		go func() {
 			n, head := poseQueueHead(dl, configured, 6)
 			poseQueueMu.Lock()
@@ -908,4 +869,11 @@ func poseQueueInfoAsync(configured map[string]bool) (int, []map[string]any) {
 		}()
 	}
 	return poseQueueCache.remaining, poseQueueCache.head
+}
+
+func poseDownloadsRoot() string {
+	if dl := os.Getenv("DOWNLOADS_ROOT"); dl != "" {
+		return dl
+	}
+	return "downloads"
 }
