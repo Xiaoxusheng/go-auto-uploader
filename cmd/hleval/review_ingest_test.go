@@ -1,9 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/jpeg"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"upload/internal/pose"
 )
 
 // spans 必须是空切片而非 nil —— nil 会被 JSON 序列化成 `"spans": null`，
@@ -98,5 +105,147 @@ func TestRiSkipFreshIgnoresCorrupt(t *testing.T) {
 	}
 	if riSkipFresh(root, stem, 12345) {
 		t.Error("标记损坏时应重试，不得跳过")
+	}
+}
+
+func riWriteFixture(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func riReadFixture(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestRiNoWorkAndResume(t *testing.T) {
+	dir := t.TempDir()
+	cfg, cache := filepath.Join(dir, "clips.json"), filepath.Join(dir, "pose.json")
+	const initial = `[{"clip":"old","verified":true,"spans":[]}]`
+	riWriteFixture(t, cfg, initial)
+	riWriteFixture(t, cache, "{")
+	riWriteFixture(t, filepath.Join(dir, "old.ts"), "ts")
+	args := []string{"-downloads", dir, "-frames", filepath.Join(dir, "frames"), "-config", cfg, "-pose-out", cache,
+		"-stable-age", "0", "-dll", "missing.dll", "-model", "missing.onnx", "-ffmpeg", "missing-ffmpeg"}
+	// 无新增时，故意损坏的特征文件不应被读取。
+	if err := runReviewIngest(args); err != nil {
+		t.Fatal(err)
+	}
+	riWriteFixture(t, filepath.Join(dir, "new.ts"), "ts")
+	if err := runReviewIngest(args); err == nil || riReadFixture(t, cache) != "{" || riReadFixture(t, cfg) != initial {
+		t.Fatal("有新增时必须报告缓存损坏，保留特征和配置原件")
+	}
+	const prior = `{"new":{"fps":1,"feats":[[0,0,0,0,0]]},"old":{"unknown":true}}`
+	riWriteFixture(t, cache, prior)
+	for i := 0; i < 2; i++ {
+		if err := runReviewIngest(args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []struct {
+		Clip            string
+		Verified, Model bool
+		Spans           []struct{ Label string }
+	}
+	if err := json.Unmarshal([]byte(riReadFixture(t, cfg)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !got[0].Verified || got[1].Clip != "new" || !got[1].Model || len(got[1].Spans) != 1 || got[1].Spans[0].Label != "none" {
+		t.Fatalf("未保留人工标记或重复入池: %+v", got)
+	}
+	if riReadFixture(t, cache) != prior {
+		t.Fatal("全部复用时不应重写缓存")
+	}
+}
+
+func TestRiCachePreservesOtherClipsAndDetectsChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pose.json")
+	riWriteFixture(t, path, `{"old":{"extension":123}}`)
+	c, err := riLoadPoseFeats(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, clip := range []string{"first", "second"} {
+		if err := c.put(clip, []poseSec{{0.8, 0.1, 0.2, 0.3, 1}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloaded, err := riLoadPoseFeats(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := reloaded.lookup("first")
+	if err != nil || len(got) != 1 || got[0][4] != 1 || len(reloaded.entries) != 3 || string(reloaded.entries["old"]) != `{"extension":123}` {
+		t.Fatalf("增量保存丢失旧字段或特征: %v, %v", got, err)
+	}
+	const updated = `{"external":{"updated":true}}`
+	riWriteFixture(t, path, updated)
+	if err := c.save(); err == nil || riReadFixture(t, path) != updated {
+		t.Fatal("外部修改后必须报错，不得覆盖新文件")
+	}
+}
+
+func TestRiMalformedCachedFramesCannotBecomeNegatives(t *testing.T) {
+	for _, row := range []string{"null", "[0,0,0,0]", "[0,0,0,0,null]"} {
+		raw := json.RawMessage(`{"fps":1,"feats":[` + row + `]}`)
+		c := riPoseCache{entries: map[string]json.RawMessage{"clip": raw}}
+		if feats, err := c.lookup("clip"); err == nil || feats != nil {
+			t.Fatalf("损坏帧 %s 被当成无人样本: %v", row, feats)
+		}
+	}
+}
+
+func TestRiInferFramesRejectsFailures(t *testing.T) {
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "f_0001.jpg"), filepath.Join(dir, "f_0002.jpg")
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, 8, 8)), nil); err != nil {
+		t.Fatal(err)
+	}
+	riWriteFixture(t, a, buf.String())
+	riWriteFixture(t, b, "bad jpeg")
+	none := func(image.Image) (*pose.FramePose, error) { return &pose.FramePose{}, nil }
+	got, err := riInferFrames([]string{a}, none)
+	if err != nil || len(got) != 1 || got[0] != (poseSec{}) {
+		t.Fatalf("真实未检出仍需记录: %#v, %v", got, err)
+	}
+	for _, files := range [][]string{{a, b}, {a, filepath.Join(dir, "f_0003.jpg")}} {
+		if got, err := riInferFrames(files, none); err == nil || got != nil {
+			t.Errorf("坏图或帧号断档应放弃整片: %v, %v", got, err)
+		}
+	}
+	want := errors.New("inference failed")
+	got, err = riInferFrames([]string{a}, func(image.Image) (*pose.FramePose, error) { return nil, want })
+	if !errors.Is(err, want) || got != nil {
+		t.Fatalf("推理失败被记作无人: %v, %v", got, err)
+	}
+}
+
+func TestRiInterruptedExtractionAndCachedScan(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "[clip]")
+	out := filepath.Join(root, "out.json")
+	if err := riExtractFrames(filepath.Join(root, "missing-ffmpeg"), "clip.ts", dir); err == nil || !riExtractIncomplete(dir) {
+		t.Fatal("抽帧中断后应保留待重试标记")
+	}
+	if err := runPoseScan(root, out, "missing.dll", "missing.onnx"); err == nil {
+		t.Fatal("不能接受抽帧中断的片段")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatal("不能将失败的片段写入缓存")
+	}
+	const cached = `{"[clip]":{"fps":1,"feats":[[0,0,0,0,0]]}}`
+	riWriteFixture(t, out, cached)
+	if err := runPoseScan(root, out, "missing.dll", "missing.onnx"); err != nil || riReadFixture(t, out) != cached {
+		t.Fatalf("全量缓存命中时不需要 ORT: %v", err)
 	}
 }

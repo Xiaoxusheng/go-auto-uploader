@@ -15,17 +15,19 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
-	_ "image/jpeg"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"upload/internal/fsutil"
 	"upload/internal/pose"
 )
 
@@ -38,7 +40,25 @@ type clipConfigEntry struct {
 
 type poseSec [5]float64 // vis, face, ext, aspect, detected
 
-// riSkipMark 碎片切片的跳过标记：抽帧失败或帧数不足，重试也不会成功。
+// JSON 默认会把 null 和短数组补成零，续跑时不能把损坏的缓存当成无人帧。
+func (s *poseSec) UnmarshalJSON(data []byte) error {
+	var values []*float64
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	if len(values) != len(s) {
+		return fmt.Errorf("姿态特征维度异常: %d", len(values))
+	}
+	for i, v := range values {
+		if v == nil {
+			return fmt.Errorf("第 %d 项姿态特征缺失", i+1)
+		}
+		s[i] = *v
+	}
+	return nil
+}
+
+// riSkipMark 碎片切片的跳过标记：成功抽帧后仍不足 20 秒才记录。
 // 记下源文件字节数——文件被重录（大小变化）时标记自动失效，重新尝试。
 // 历史问题：这类片不进 clips_config，每轮 walk 都被当「新片」重扫重抽；
 // 实测 11 片待入池里 10 片是 3~18 秒碎片，每 3 分钟白跑一遍。
@@ -50,6 +70,13 @@ type riSkipMark struct {
 }
 
 func cmdReviewIngest(args []string) {
+	if err := runReviewIngest(args); err != nil {
+		fmt.Fprintln(os.Stderr, "review-ingest:", err)
+		os.Exit(1)
+	}
+}
+
+func runReviewIngest(args []string) error {
 	fs := flag.NewFlagSet("review-ingest", flag.ExitOnError)
 	downloads := fs.String("downloads", "D:/upload/downloads", "录制根目录")
 	framesRoot := fs.String("frames", "D:/upload/_diag/train/_pose_pilot/frames", "帧输出根目录")
@@ -64,35 +91,51 @@ func cmdReviewIngest(args []string) {
 	visMin := fs.Float64("vismin", pose.PrelabelVisMin, "检出秒 vis 均值下限")
 	faceMax := fs.Float64("facemax", pose.PrelabelFaceMax, "检出秒 face 均值上限")
 	_ = fs.Parse(args)
-
-	cfgRaw, rerr := os.ReadFile(*cfgPath)
-	if rerr != nil {
-		fmt.Fprintln(os.Stderr, "读 clips_config 失败:", rerr)
-		os.Exit(1)
+	if *winSec <= 0 {
+		return errors.New("预标窗口 -win 必须大于 0")
 	}
-	var cfg []clipConfigEntry
-	if jerr := json.Unmarshal(cfgRaw, &cfg); jerr != nil {
-		fmt.Fprintln(os.Stderr, "解析 clips_config 失败:", jerr)
-		os.Exit(1)
+	// 仅取已有片名，保留人工标注与尚未被本工具识别的字段。
+	var cfg []json.RawMessage
+	cfgFile, err := riReadJSON(*cfgPath, &cfg)
+	if err != nil {
+		return fmt.Errorf("读取 clips_config: %w", err)
 	}
 	known := map[string]bool{}
-	for _, c := range cfg {
+	for _, raw := range cfg {
+		var c struct{ Clip string }
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return fmt.Errorf("解析 clips_config: %w", err)
+		}
 		known[c.Clip] = true
 	}
-	poseLoaded := riLoadPoseFeats(*poseOut)
 
 	now := time.Now()
 	var news []string
 	skipped := 0
-	walkErr := filepath.Walk(*downloads, func(p string, info os.FileInfo, werr error) error {
-		if werr != nil || info.IsDir() {
+	walkErr := filepath.WalkDir(*downloads, func(p string, entry os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if entry.IsDir() {
 			return nil
 		}
-		if !strings.HasSuffix(strings.ToLower(p), ".ts") || strings.Contains(p, "高光") {
+		// 网页导入的 MP4 由监听器按单文件传入，不改变目录批量扫描的范围。
+		importMP4 := p == *downloads && strings.EqualFold(filepath.Ext(p), ".mp4")
+		if (!strings.HasSuffix(strings.ToLower(p), ".ts") && !importMP4) || strings.Contains(p, "高光") {
 			return nil
 		}
 		stem := strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))
-		if known[stem] || now.Sub(info.ModTime()) < time.Duration(*stableAge)*time.Second {
+		if known[stem] {
+			return nil
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // 并行归档已移走
+		}
+		if err != nil {
+			return err
+		}
+		if now.Sub(info.ModTime()) < time.Duration(*stableAge)*time.Second {
 			return nil
 		}
 		// 已判死的碎片：源文件字节数未变则不再重抽（历史：每轮重扫重抽同一批）
@@ -104,98 +147,102 @@ func cmdReviewIngest(args []string) {
 		return nil
 	})
 	if walkErr != nil {
-		fmt.Fprintln(os.Stderr, "扫目录失败:", walkErr)
-		os.Exit(1)
+		return fmt.Errorf("扫目录失败: %w", walkErr)
 	}
 	sort.Strings(news)
 	fmt.Printf("待入池新切片: %d（已跳过碎片 %d）\n", len(news), skipped)
 	if len(news) == 0 {
 		fmt.Println("无新增，完成。")
-		return
+		return nil
 	}
 
-	det, err := pose.NewDetector(*dllPath, *modelPath)
+	cache, err := riLoadPoseFeats(*poseOut)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "姿态初始化失败:", err)
-		os.Exit(1)
+		return err
 	}
-	defer func() { _ = det.Close() }()
+	det := riDetector{dll: *dllPath, model: *modelPath}
+	defer det.close()
 
-	added := 0
+	added, failed := 0, 0
 	for i, src := range news {
 		stem := strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
-		// 续跑快路径：pose 特征已存但 config 未落盘的片（上次中断），
-		// 直接用存量特征预标入池，不重抽帧不重推理。
-		if stored, ok := poseLoaded[stem]; ok && len(stored) > 0 {
-			spans := riPrelabel(stored, *winSec, *detMin, *visMin, *faceMax)
-			cfg = append(cfg, clipConfigEntry{
-				Clip:  stem,
-				Prior: "模型预标（自动入池）",
-				Spans: spans,
-				Model: true,
-			})
-			known[stem] = true
-			added++
-			if werr := riWriteConfig(*cfgPath, cfg); werr != nil {
-				fmt.Fprintln(os.Stderr, "写 config 失败:", werr)
-				os.Exit(1)
-			}
-			fmt.Printf("  [%d/%d] %s: 续跑复用 %d 秒特征 / %d 段预标\n",
-				i+1, len(news), trunc(stem, 40), len(stored), len(spans))
+		if known[stem] {
 			continue
 		}
-		fdir := filepath.Join(*framesRoot, stem)
-		if riCountFrames(fdir) < 20 {
-			if exerr := riExtractFrames(*ffmpegBin, src, fdir); exerr != nil {
-				fmt.Printf("  [%d/%d] 抽帧失败 %s: %v\n", i+1, len(news), stem, exerr)
-				riWriteSkip(*framesRoot, stem, "extract-failed", 0, riFileSize(src))
-				continue
-			}
+		feats, err := cache.lookup(stem)
+		if err != nil {
+			return err
 		}
-		jpegs := riFrameList(fdir)
-		if len(jpegs) < 20 {
-			fmt.Printf("  [%d/%d] 帧不足，跳过 %s (%d)\n", i+1, len(news), stem, len(jpegs))
-			riWriteSkip(*framesRoot, stem, "too-few-frames", len(jpegs), riFileSize(src))
-			continue
-		}
-		feats := make([]poseSec, 0, len(jpegs))
-		for _, jp := range jpegs {
-			img, derr := riDecodeImage(jp)
-			if derr != nil {
-				feats = append(feats, poseSec{})
+		reuse := "续跑复用 "
+		if len(feats) == 0 {
+			reuse = ""
+			fdir := filepath.Join(*framesRoot, stem)
+			jpegs, err := riFrameList(fdir)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if len(jpegs) < 20 || riExtractIncomplete(fdir) {
+				if err := riExtractFrames(*ffmpegBin, src, fdir); err != nil {
+					fmt.Fprintf(os.Stderr, "  [%d/%d] 抽帧失败 %s: %v\n", i+1, len(news), stem, err)
+					failed++
+					continue
+				}
+				jpegs, err = riFrameList(fdir)
+				if err != nil {
+					return err
+				}
+			}
+			if len(jpegs) < 20 {
+				fmt.Printf("  [%d/%d] 帧不足，跳过 %s (%d)\n", i+1, len(news), stem, len(jpegs))
+				riWriteSkip(*framesRoot, stem, "too-few-frames", len(jpegs), riFileSize(src))
 				continue
 			}
-			fp, derr := det.DetectImage(img)
-			if derr != nil {
-				feats = append(feats, poseSec{})
+			feats, err = riInferFrames(jpegs, det.detect)
+			if err != nil {
+				if det.initErr != nil {
+					return err
+				}
+				fmt.Fprintf(os.Stderr, "  [%d/%d] %s: %v\n", i+1, len(news), stem, err)
+				failed++
 				continue
 			}
-			ff := pose.FeaturesFromFrame(fp, img.Bounds().Dx(), img.Bounds().Dy())
-			if !ff.Detected {
-				feats = append(feats, poseSec{})
-				continue
+			// 先落特征，再发布预标。第二步中断时，下次只需复用缓存。
+			if err := cache.put(stem, feats); err != nil {
+				return err
 			}
-			feats = append(feats, poseSec{ff.VisRatio, ff.FaceFrac, ff.ExtH, ff.Aspect, 1})
+			if err := cache.save(); err != nil {
+				return err
+			}
 		}
 		spans := riPrelabel(feats, *winSec, *detMin, *visMin, *faceMax)
-		cfg = append(cfg, clipConfigEntry{
+		entry, err := json.Marshal(clipConfigEntry{
 			Clip:  stem,
 			Prior: "模型预标（自动入池）",
 			Spans: spans,
 			Model: true,
 		})
-		riMergePoseFeats(*poseOut, stem, feats)
-		if werr := riWriteConfig(*cfgPath, cfg); werr != nil {
-			fmt.Fprintln(os.Stderr, "写 config 失败:", werr)
-			os.Exit(1)
+		if err != nil {
+			return err
+		}
+		cfg = append(cfg, entry)
+		b, err := json.MarshalIndent(cfg, "", " ")
+		if err != nil {
+			return err
+		}
+		if err := cfgFile.replace(b); err != nil {
+			return fmt.Errorf("写 config 失败: %w", err)
 		}
 		// 曾判死但这次成功（源文件变过），清掉旧标记
 		_ = os.Remove(riSkipPath(*framesRoot, stem))
 		known[stem] = true
 		added++
-		fmt.Printf("  [%d/%d] %s: %d 帧 / %d 段预标\n", i+1, len(news), trunc(stem, 40), len(feats), len(spans))
+		fmt.Printf("  [%d/%d] %s: %s%d 帧 / %d 段预标\n", i+1, len(news), stem, reuse, len(feats), len(spans))
+	}
+	if failed > 0 {
+		return fmt.Errorf("新增 %d 片，%d 片失败未入池，待重试", added, failed)
 	}
 	fmt.Printf("review-ingest 完成: 新增 %d 片（config 总 %d 片）\n", added, len(cfg))
+	return nil
 }
 
 // riSkipPath 碎片跳过标记路径（放在该片的帧目录下，与帧同生共死）。
@@ -240,66 +287,104 @@ func riFileSize(p string) int64 {
 	return 0
 }
 
-// riWriteConfig 原子落盘 clips_config（临时文件 + 改名，复核页随时在读）。
-func riWriteConfig(cfgPath string, cfg []clipConfigEntry) error {
-	b, err := json.MarshalIndent(cfg, "", " ")
+// 记录读取的版本。若推理过程中有别的进程更新了文件，拒绝用旧快照覆盖它。
+type riJSONFile struct {
+	path string
+	info os.FileInfo
+}
+
+func riReadJSON(path string, dst any) (riJSONFile, error) {
+	f := riJSONFile{path: path}
+	info, err := os.Stat(path)
+	if err != nil {
+		return f, err
+	}
+	f.info = info
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return f, err
+	}
+	return f, json.Unmarshal(b, dst)
+}
+
+func (f *riJSONFile) replace(data []byte) error {
+	current, err := os.Stat(f.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if (current == nil) != (f.info == nil) || current != nil && (!os.SameFile(current, f.info) ||
+		current.Size() != f.info.Size() || !current.ModTime().Equal(f.info.ModTime())) {
+		return fmt.Errorf("%s 已被其他进程修改，请重新运行", f.path)
+	}
+	perm := os.FileMode(0o644)
+	if current != nil {
+		perm = current.Mode().Perm()
+	}
+	if err := fsutil.AtomicWrite(f.path, data, perm); err != nil {
+		return err
+	}
+	f.info, err = os.Stat(f.path)
+	return err
+}
+
+type riPoseCache struct {
+	file    riJSONFile
+	entries map[string]json.RawMessage
+}
+
+type riPoseEntry struct {
+	FPS   int       `json:"fps"`
+	Feats []poseSec `json:"feats"`
+}
+
+// 仅在有新切片时读一次索引。只展开需要续跑的片，保留其余片的所有字段。
+func riLoadPoseFeats(path string) (*riPoseCache, error) {
+	c := &riPoseCache{entries: make(map[string]json.RawMessage)}
+	var err error
+	c.file, err = riReadJSON(path, &c.entries)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取姿态特征 %s: %w", path, err)
+	}
+	if c.entries == nil {
+		return nil, fmt.Errorf("姿态特征 %s 应为 JSON 对象", path)
+	}
+	return c, nil
+}
+
+func (c *riPoseCache) lookup(clip string) ([]poseSec, error) {
+	raw, ok := c.entries[clip]
+	if !ok {
+		return nil, nil
+	}
+	var entry riPoseEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return nil, fmt.Errorf("解析 %s 姿态特征: %w", clip, err)
+	}
+	if len(entry.Feats) == 0 || (entry.FPS != 0 && entry.FPS != 1) {
+		return nil, fmt.Errorf("%s 姿态特征为空或帧率非 1 fps", clip)
+	}
+	return entry.Feats, nil
+}
+
+func (c *riPoseCache) put(clip string, feats []poseSec) error {
+	b, err := json.Marshal(riPoseEntry{FPS: 1, Feats: feats})
+	if err != nil {
+		return fmt.Errorf("编码 %s 姿态特征: %w", clip, err)
+	}
+	c.entries[clip] = b
+	return nil
+}
+
+func (c *riPoseCache) save() error {
+	// 特征 JSON 可达数十 MB，使用紧凑格式以减少写盘量。
+	b, err := json.Marshal(c.entries)
 	if err != nil {
 		return err
 	}
-	tmp := cfgPath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
+	if err := c.file.replace(b); err != nil {
+		return fmt.Errorf("保存姿态特征: %w", err)
 	}
-	return os.Rename(tmp, cfgPath)
-}
-
-// riLoadPoseFeats 读存量每秒姿态特征（中断续跑用）。
-func riLoadPoseFeats(poseOut string) map[string][]poseSec {
-	m := map[string][]poseSec{}
-	b, err := os.ReadFile(poseOut)
-	if err != nil {
-		return m
-	}
-	var raw map[string]json.RawMessage
-	if json.Unmarshal(b, &raw) != nil {
-		return m
-	}
-	for clip, rb := range raw {
-		var e struct {
-			Feats [][5]float64 `json:"feats"`
-		}
-		if json.Unmarshal(rb, &e) != nil {
-			continue
-		}
-		fs := make([]poseSec, len(e.Feats))
-		for i, f := range e.Feats {
-			fs[i] = poseSec(f)
-		}
-		m[clip] = fs
-	}
-	return m
-}
-
-func riMergePoseFeats(poseOut, clip string, feats []poseSec) {
-	m := map[string]json.RawMessage{}
-	if b, err := os.ReadFile(poseOut); err == nil {
-		_ = json.Unmarshal(b, &m)
-	}
-	entry := struct {
-		FPS   int          `json:"fps"`
-		Feats [][5]float64 `json:"feats"`
-	}{FPS: 1, Feats: make([][5]float64, len(feats))}
-	for i, f := range feats {
-		entry.Feats[i] = [5]float64(f)
-	}
-	b, err := json.Marshal(entry)
-	if err != nil {
-		return
-	}
-	m[clip] = b
-	if wb, werr := json.MarshalIndent(m, "", " "); werr == nil {
-		_ = os.WriteFile(poseOut, wb, 0o644)
-	}
+	return nil
 }
 
 // riPrelabel 8s 窗预标 → 连续段。
@@ -336,32 +421,100 @@ func riPrelabel(feats []poseSec, winSec int, detMin, visMin, faceMax float64) []
 	return spans
 }
 
-func riCountFrames(dir string) int {
-	n, _ := filepath.Glob(filepath.Join(dir, "f_*.jpg"))
-	return len(n)
+func riFrameList(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), "f_") && strings.HasSuffix(e.Name(), ".jpg") {
+			files = append(files, filepath.Join(dir, e.Name()))
+		}
+	}
+	// 超过 9999 帧时，按纯字典序会把 f_10000.jpg 排在 f_1001.jpg 前面。
+	sort.Slice(files, func(i, j int) bool {
+		if len(files[i]) != len(files[j]) {
+			return len(files[i]) < len(files[j])
+		}
+		return files[i] < files[j]
+	})
+	return files, nil
 }
 
-func riFrameList(dir string) []string {
-	f, _ := filepath.Glob(filepath.Join(dir, "f_*.jpg"))
-	sort.Strings(f)
-	return f
+func riExtractIncomplete(fdir string) bool {
+	_, err := os.Stat(filepath.Join(fdir, ".extracting"))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 func riExtractFrames(ffmpegBin, src, fdir string) error {
 	if mkerr := os.MkdirAll(fdir, 0o755); mkerr != nil {
 		return mkerr
 	}
-	cmd := exec.Command(ffmpegBin, "-y", "-i", src, "-vf", "fps=1,scale=480:-2",
-		"-q:v", "5", filepath.Join(fdir, "f_%04d.jpg"))
-	return cmd.Run()
+	// 中途退出时可能已经写了 20 张以上的 JPG，下轮仍需重新抽帧。
+	mark := filepath.Join(fdir, ".extracting")
+	if err := os.WriteFile(mark, nil, 0o644); err != nil {
+		return err
+	}
+	cmd := exec.Command(ffmpegBin, "-nostdin", "-y", "-filter_threads", "1", "-threads", "1",
+		"-protocol_whitelist", "file", "-format_whitelist", "mov,mpegts",
+		"-i", src, "-vf", "fps=1,scale=480:-2", "-threads", "1", "-q:v", "5", filepath.Join(fdir, "f_%04d.jpg"))
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	return os.Remove(mark)
 }
 
-func riDecodeImage(p string) (image.Image, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
+// 第一次真正需要推理时才加载 ORT，缓存命中或仅有碎片时无需运行时。
+type riDetector struct {
+	dll, model string
+	det        *pose.Detector
+	initErr    error
+}
+
+func (d *riDetector) detect(img image.Image) (*pose.FramePose, error) {
+	if d.det == nil {
+		d.det, d.initErr = pose.NewDetector(d.dll, d.model)
+		if d.initErr != nil {
+			return nil, fmt.Errorf("姿态初始化失败: %w", d.initErr)
+		}
 	}
-	defer f.Close()
-	img, _, err := image.Decode(f)
-	return img, err
+	return d.det.DetectImage(img)
+}
+
+func (d *riDetector) close() {
+	if d.det != nil {
+		_ = d.det.Close()
+	}
+}
+
+// 抽帧按每秒一张对齐。缺图、坏图与推理错误不能作为无人负样本，也不能压缩时间轴。
+func riInferFrames(files []string, detect func(image.Image) (*pose.FramePose, error)) ([]poseSec, error) {
+	for i, file := range files {
+		name := filepath.Base(file)
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, "f_"), ".jpg"))
+		if err != nil || n != i+1 {
+			return nil, fmt.Errorf("帧号不连续，需要 f_%04d.jpg，实际 %s", i+1, name)
+		}
+	}
+	feats := make([]poseSec, len(files))
+	for i, file := range files {
+		name := filepath.Base(file)
+		img, err := loadFrameImage(file)
+		if err != nil {
+			return nil, fmt.Errorf("解码 %s: %w", name, err)
+		}
+		fp, err := detect(img)
+		if err != nil {
+			return nil, fmt.Errorf("推理 %s: %w", name, err)
+		}
+		if fp == nil {
+			return nil, fmt.Errorf("推理 %s 未返回结果", name)
+		}
+		ff := pose.FeaturesFromFrame(fp, img.Bounds().Dx(), img.Bounds().Dy())
+		if ff.Detected {
+			feats[i] = poseSec{ff.VisRatio, ff.FaceFrac, ff.ExtH, ff.Aspect, 1}
+		}
+	}
+	return feats, nil
 }

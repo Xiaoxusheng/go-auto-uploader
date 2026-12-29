@@ -28,6 +28,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"upload/internal/fsutil"
 )
 
 func cmdCleanupSources(args []string) {
@@ -74,6 +76,21 @@ func cmdCleanupSources(args []string) {
 	})
 	sort.Strings(files)
 
+	if !*dryRun {
+		frames, err := os.OpenRoot(*framesRoot)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "保护源片，帧目录不可用: %v\n", err)
+			return
+		}
+		defer frames.Close()
+		release, err := fsutil.LockPoseCleanup(frames)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "跳过源片清理: %v\n", err)
+			return
+		}
+		defer release()
+	}
+
 	now := time.Now()
 	var deleted []string
 	var freedBytes int64
@@ -86,6 +103,10 @@ func cmdCleanupSources(args []string) {
 			continue
 		case protect[stem]:
 			keptProtect++ // 保护集合（冻结/探针源），宁保守
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(*framesRoot, stem, ".pose-cleaning")); !os.IsNotExist(err) {
+			keptNoFrame++ // 图片清理曾中途停止，不能再删源片。
 			continue
 		}
 		// 注意：这里传的是 glob 模式，必须直接 Glob——mustGlob 是「列目录」语义，

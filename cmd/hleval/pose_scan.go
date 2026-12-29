@@ -10,16 +10,12 @@
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"os"
 	"path/filepath"
-	"sort"
-
-	"upload/internal/pose"
 )
 
 func cmdPoseScan(args []string) {
@@ -33,83 +29,72 @@ func cmdPoseScan(args []string) {
 		fmt.Fprintln(os.Stderr, "pose-scan: 需要 -frames 与 -out")
 		os.Exit(2)
 	}
-
-	det, err := pose.NewDetector(*dllPath, *modelPath)
-	if err != nil {
+	if err := runPoseScan(*framesRoot, *out, *dllPath, *modelPath); err != nil {
 		fmt.Fprintln(os.Stderr, "pose-scan:", err)
 		os.Exit(1)
 	}
-	defer func() { _ = det.Close() }()
+}
 
-	type clipFeats struct {
-		FPS   int          `json:"fps"`
-		Feats [][5]float64 `json:"feats"`
-	}
-	result := map[string]clipFeats{}
-	// 增量模式：输出文件已存在时保留已有 clip 结果（只推理新增 clip）
-	if b, rerr := os.ReadFile(*out); rerr == nil {
-		var prev map[string]clipFeats
-		if jerr := json.Unmarshal(b, &prev); jerr == nil {
-			for k, v := range prev {
-				result[k] = v
-			}
-		}
-	}
-
-	entries, err := os.ReadDir(*framesRoot)
+func runPoseScan(framesRoot, out, dll, model string) error {
+	cache, err := riLoadPoseFeats(out)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "读目录失败:", err)
-		os.Exit(1)
+		return err
 	}
-	names := []string{}
+	entries, err := os.ReadDir(framesRoot)
+	if err != nil {
+		return fmt.Errorf("读目录失败: %w", err)
+	}
+	det := riDetector{dll: dll, model: model}
+	defer det.close()
+	added, failed := 0, 0
 	for _, e := range entries {
-		if e.IsDir() {
-			names = append(names, e.Name())
+		if !e.IsDir() {
+			continue
 		}
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		if _, done := result[name]; done {
-			continue // 增量：已推理过的 clip 跳过
+		name := e.Name()
+		if _, done := cache.entries[name]; done {
+			continue
 		}
-		files, _ := filepath.Glob(filepath.Join(*framesRoot, name, "f_*.jpg"))
+		dir := filepath.Join(framesRoot, name)
+		if riExtractIncomplete(dir) {
+			fmt.Fprintf(os.Stderr, "%s: 抽帧未完成\n", name)
+			failed++
+			continue
+		}
+		files, err := riFrameList(dir)
+		if err != nil {
+			return err
+		}
 		if len(files) == 0 {
 			continue
 		}
-		sort.Strings(files)
-		cf := clipFeats{FPS: 1}
-		for _, f := range files {
-			img, derr := loadFrameImage(f)
-			if derr != nil {
-				cf.Feats = append(cf.Feats, [5]float64{0, 0, 0, 0, 0})
-				continue
+		feats, err := riInferFrames(files, det.detect)
+		if err != nil {
+			if det.initErr != nil {
+				return err
 			}
-			fp, derr := det.DetectImage(img)
-			if derr != nil {
-				cf.Feats = append(cf.Feats, [5]float64{0, 0, 0, 0, 0})
-				continue
-			}
-			ff := pose.FeaturesFromFrame(fp, img.Bounds().Dx(), img.Bounds().Dy())
-			if !ff.Detected {
-				cf.Feats = append(cf.Feats, [5]float64{0, 0, 0, 0, 0})
-				continue
-			}
-			cf.Feats = append(cf.Feats, [5]float64{ff.VisRatio, ff.FaceFrac, ff.ExtH, ff.Aspect, 1})
+			fmt.Fprintf(os.Stderr, "%s: %v\n", name, err)
+			failed++
+			continue
 		}
-		result[name] = cf
-		fmt.Printf("%s: %d 秒\n", name, len(cf.Feats))
+		if err := cache.put(name, feats); err != nil {
+			return err
+		}
+		added++
+		fmt.Printf("%s: %d 秒\n", name, len(feats))
 	}
-
-	b, _ := json.MarshalIndent(result, "", " ")
-	if werr := os.WriteFile(*out, b, 0o644); werr != nil {
-		fmt.Fprintln(os.Stderr, "写文件失败:", werr)
-		os.Exit(1)
+	if added > 0 || (cache.file.info == nil && failed == 0) {
+		if err := cache.save(); err != nil {
+			return err
+		}
 	}
-	fmt.Printf("pose-scan 完成 → %s（%d 片）\n", *out, len(result))
+	if failed > 0 {
+		return fmt.Errorf("新增 %d 片，%d 片失败未写入，待重试", added, failed)
+	}
+	fmt.Printf("pose-scan 完成 → %s（%d 片）\n", out, len(cache.entries))
+	return nil
 }
 
-// loadFrameImage 解码图片文件（Windows 中文路径安全）。
 func loadFrameImage(p string) (image.Image, error) {
 	f, err := os.Open(p)
 	if err != nil {

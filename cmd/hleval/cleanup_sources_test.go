@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"upload/internal/fsutil"
 )
 
 // TestCmdCleanupSourcesRules 验证删除规则：池内+老+有帧 → 删；
@@ -49,10 +51,33 @@ func TestCmdCleanupSourcesRules(t *testing.T) {
 		{"clip":"clipE"},{"clip":"clipC"}]`), 0o644)
 
 	logP := filepath.Join(root, "audit.log")
-	cmdCleanupSources([]string{
+	args := []string{
 		"-downloads", dl, "-config", cfg, "-frames", fr,
 		"-protect-dirs", pd, "-min-age-hours", "1", "-log", logP,
-	})
+	}
+	frames, err := os.OpenRoot(fr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frames.Close()
+	release, err := fsutil.LockPoseCleanup(frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdCleanupSources(args)
+	release()
+	if _, err := os.Stat(pA); err != nil {
+		t.Fatal("清理抽帧时，不可同时清理源片")
+	}
+	mark := mk(filepath.Join(fr, "clipA"), ".pose-cleaning", time.Hour)
+	cmdCleanupSources(args)
+	if _, err := os.Stat(pA); err != nil {
+		t.Fatal("清理抽帧中断时须保留原片")
+	}
+	if err := os.Remove(mark); err != nil {
+		t.Fatal(err)
+	}
+	cmdCleanupSources(args)
 
 	if _, err := os.Stat(pA); !os.IsNotExist(err) {
 		t.Fatalf("clipA 应已删除")
