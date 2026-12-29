@@ -5,11 +5,15 @@ package pose
 
 import "context"
 
+// SecondaryEnabled 纯 Go 构建无姿态推理能力。
+func SecondaryEnabled() bool { return false }
+
 // GateOptions 段级过滤参数（保留类型，便于调用点两种构建同构）。
 type GateOptions struct {
 	DetMin float64
 	// FPS 段内抽帧率（纯 Go 构建不抽帧，字段仅为调用点同构保留）。默认 5。
 	FPS       int
+	Threads   int
 	VisMin    float64
 	FaceMax   float64
 	KeepRatio float64
@@ -17,6 +21,8 @@ type GateOptions struct {
 	HeadEnable    bool
 	HeadModelPath string
 	HeadFrac      float64
+	MinDuration   int
+	Links         *ClipLinks
 }
 
 // GatePassWith 纯 Go 构建恒放行。

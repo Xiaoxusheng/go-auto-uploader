@@ -22,6 +22,7 @@ import (
 	"upload/internal/hashstore"
 	"upload/internal/highlight"
 	"upload/internal/pose"
+	"upload/internal/posecache"
 	"upload/internal/procutil"
 	"upload/internal/recorder"
 )
@@ -120,7 +121,7 @@ var (
 
 // highlightLoop 周期性扫描录像目录，对已写完的切片做高光分析。
 //
-// 串行执行（一轮按 highlightBatchSize 逐个分析，不并发）：
+// 每轮最多投递 highlightBatchSize 片。
 // 分析要解一遍码，与录制进程抢 CPU 和磁盘 IO，串行是历史默认（workers=1）；
 // 吞吐追不上录制速度时（积压持续增长）可配 highlight_analyze_workers 开多路并行。
 func highlightLoop() {
@@ -128,9 +129,10 @@ func highlightLoop() {
 	// highlightClaim 无从判断归属，会放行上传流程删源。
 	highlightRefreshTargets()
 
-	// worker 池：N 路并行分析（config 钳制 1-4）。worker 生命周期与进程一致；
-	// 运行中调大并行路数由每轮 highlightEnsureWorkers 补齐，调小需重启进程。
-	highlightEnsureWorkers(AppCfg().Builtin.HighlightAnalyzeWorkers)
+	// 每轮按最新设置更新并行上限。调低时让已开始的分析正常完成，避免丢片。
+	limits := make(chan int)
+	go dispatchHighlightTasks(highlightTaskCh, limits, runHighlightTask)
+	limits <- highlightWorkerLimit(AppCfg().Builtin)
 
 	t := time.NewTicker(highlightScanInterval)
 	defer t.Stop()
@@ -141,7 +143,7 @@ func highlightLoop() {
 		// 兜底清理放在最前面：它处理的是「正常路径永远碰不到」的文件，
 		// 且内部自带间隔控制，不会每轮都 walk。
 		highlightSweepExpiredSources()
-		highlightEnsureWorkers(AppCfg().Builtin.HighlightAnalyzeWorkers)
+		limits <- highlightWorkerLimit(AppCfg().Builtin)
 		highlightSchedulePass()
 	}
 }
@@ -165,36 +167,42 @@ var highlightTaskCh = make(chan highlightTask, 64)
 // 同一份内容并写同一个 `<名>_highlight.mp4` 产物 —— 一边上传一边被覆写，最坏传上去半截文件。
 var highlightInFlight sync.Map
 
-// highlightWorkerCount 当前存活的 worker 数（只在 highlightLoop 调度协程里增、worker 启动时增）。
-var highlightWorkerCount atomic.Int64
-
-// highlightEnsureWorkers 按配置补齐 worker 数（运行中调大并行路数即时生效；
-// 只增不减——多余的 worker 在队列为空时阻塞在 channel 上，无 CPU 消耗，调小需重启进程）。
-func highlightEnsureWorkers(target int) {
-	if target < 1 {
-		target = 1
-	}
+// dispatchHighlightTasks 独占并发计数。达到上限时暂停接收，排队的分片仍由原队列去重。
+func dispatchHighlightTasks(tasks <-chan highlightTask, limits <-chan int, run func(highlightTask)) {
+	const maxWorkers = 4
+	done := make(chan struct{}, maxWorkers)
+	active, limit := 0, 0
 	for {
-		cur := highlightWorkerCount.Load()
-		if cur >= int64(target) {
-			return
+		var ready <-chan highlightTask
+		if active < limit {
+			ready = tasks
 		}
-		if highlightWorkerCount.CompareAndSwap(cur, cur+1) {
-			go highlightWorker()
+		select {
+		case n, ok := <-limits:
+			if !ok {
+				return
+			}
+			limit = min(maxWorkers, max(1, n))
+		case task, ok := <-ready:
+			if !ok {
+				return
+			}
+			active++
+			go func() {
+				run(task)
+				done <- struct{}{}
+			}()
+		case <-done:
+			active--
 		}
 	}
 }
 
-// highlightWorker 消费任务队列逐片分析；暂停时取到的任务直接丢弃（下轮重投）。
-func highlightWorker() {
-	defer highlightWorkerCount.Add(-1)
-	for task := range highlightTaskCh {
-		if !IsRunning() {
-			highlightInFlight.Delete(highlightStateKey(task.src))
-			continue
-		}
+func runHighlightTask(task highlightTask) {
+	key := highlightStateKey(task.src)
+	defer highlightInFlight.Delete(key)
+	if IsRunning() {
 		analyzeClip(task.src, task.outDir, highlightOptions(AppCfg().Builtin))
-		highlightInFlight.Delete(highlightStateKey(task.src))
 	}
 }
 
@@ -217,6 +225,9 @@ var highlightLastSweep time.Time
 // 到点一律放行删除 —— 宁可漏掉一个还没传出去的源片，也不让磁盘被吃满
 // （与 highlightClaimTTL 同一取舍）。显式配 0 或负值可关闭本清理。
 func highlightSweepExpiredSources() {
+	if os.Getenv("POSE_LEARN_ROOT") != "" {
+		return
+	}
 	days := AppCfg().Builtin.SourceRetentionDays()
 	if days <= 0 {
 		return
@@ -694,6 +705,10 @@ func highlightOutDirFor(path string) string {
 // 判定的硬前提只有一个：**已经不需要这份原片了**。见 highlightShouldDeleteSource。
 func highlightDisposeSource(src string) {
 	_, claimed := highlightClaimed.LoadAndDelete(src)
+	// 本机训练实例须保留有效原片，不能因主播开启了「只传高光」而删掉训练素材。
+	if os.Getenv("POSE_LEARN_ROOT") != "" {
+		return
+	}
 	// 定论 = 已产出 / 未检出 / 重试轮数耗尽（highlightConcluded）。
 	// 失败但还在冷却期的片不是定论——留着等自动重试，删了就没得重了。
 	e, _ := highlightStateGet(src)
@@ -765,6 +780,9 @@ func highlightShouldDeleteSource(claimed, concluded, uploaded, onlyTarget bool) 
 // highlightReapStaleClaims 回收超时未被处理的认领文件。
 // 认领的前提是高光循环会来处理；若循环停摆，宁可漏一个高光也不要吃满磁盘。
 func highlightReapStaleClaims() {
+	if os.Getenv("POSE_LEARN_ROOT") != "" {
+		return
+	}
 	now := time.Now()
 	// 磁盘告急时缩短认领有效期：这时候「保住录制」比「多留一会儿等高光」重要。
 	ttl := highlightClaimTTL()
@@ -791,6 +809,24 @@ func highlightReapStaleClaims() {
 	})
 }
 
+// 慢 CPU 只限制高光分析，并不限制同时录制多少个房间。
+func highlightWorkerLimit(b config.BuiltinSettings) int {
+	if g := b.HighlightPoseGate; g != nil && g.Enable && g.HeadFilterEnable && pose.LowCPU() {
+		return 1
+	}
+	return b.HighlightAnalyzeWorkers
+}
+
+// EffectivePoseGate 返回实际生效的抽帧参数，不将慢 CPU 的运行时上限写回配置。
+func EffectivePoseGate(g *config.HighlightPoseGateConfig) *config.HighlightPoseGateConfig {
+	if g != nil && g.Enable && g.HeadFilterEnable && pose.LowCPU() {
+		effective := *g
+		effective.FPS = 1
+		return &effective
+	}
+	return g
+}
+
 // highlightOptions 把全局配置映射成分析参数。
 func highlightOptions(b config.BuiltinSettings) highlight.Options {
 	o := highlight.DefaultOptions()
@@ -815,7 +851,7 @@ func highlightOptions(b config.BuiltinSettings) highlight.Options {
 		o.MinAC1 = b.HighlightMinAC1
 	}
 	// 姿态语义门：enable=true 才启用；参数已在 config applyDefaults 回落定标区间。
-	if g := b.HighlightPoseGate; g != nil && g.Enable {
+	if g := EffectivePoseGate(b.HighlightPoseGate); g != nil && g.Enable {
 		o.PoseGate = &highlight.PoseGateParams{
 			Enabled:   true,
 			DetMin:    g.DetMin,
@@ -832,6 +868,22 @@ func highlightOptions(b config.BuiltinSettings) highlight.Options {
 		}
 	}
 	return o
+}
+
+func poseGateOptions(opts highlight.Options) pose.GateOptions {
+	g := opts.PoseGate
+	return pose.GateOptions{
+		FPS:           g.FPS,
+		Threads:       opts.Threads,
+		DetMin:        g.DetMin,
+		VisMin:        g.VisMin,
+		FaceMax:       g.FaceMax,
+		KeepRatio:     g.KeepRatio,
+		HeadEnable:    g.HeadFilterEnable,
+		HeadModelPath: g.HeadModel,
+		HeadFrac:      g.HeadFrac,
+		MinDuration:   opts.MinDuration,
+	}
 }
 
 // findStableClips 列出目录下已写完的录像切片（savePath/主播/日期/*.ts），按修改时间**正序**。
@@ -1093,7 +1145,12 @@ func analyzeClip(src, outDir string, opts highlight.Options) {
 	}
 
 	segs := highlight.SelectWithBlocks(highlight.Score(series, opts), series.Motion, nil, opts)
-	if len(segs) == 0 {
+	var links *pose.ClipLinks
+	if g := opts.PoseGate; g != nil && g.Enabled && g.HeadFilterEnable && pose.SecondaryEnabled() {
+		links = &pose.ClipLinks{Duration: series.Len(), MaxDuration: opts.MaxDuration, MaxPerClip: opts.MaxPerClip, LoadScan: posecache.ReadScan}
+		links.Prev, links.PrevDuration, links.Next = highlightNeighbors(ctx, ffmpegBin, src, series.Len())
+	}
+	if len(segs) == 0 && links == nil {
 		log.Printf("[HIGHLIGHT] ⚪ %s 未检出高光段（整段都很平）", base)
 		highlightStateSet(src, highlightEntry{})
 		return
@@ -1110,18 +1167,16 @@ func analyzeClip(src, outDir string, opts highlight.Options) {
 		// 门单独一份预算：抽帧 + 逐帧推理是本链路最慢的一段，
 		// 让它把总超时吃光就会饿死后面的裁切（见 highlightProbeTimeout 注释）。
 		gateCtx, cancelGate := context.WithTimeout(ctx, highlightGateTimeout)
-		kept, dropped, gerr := pose.FilterSegments(gateCtx, ffmpegBin, src, spans, pose.GateOptions{
-			DetMin:    opts.PoseGate.DetMin,
-			VisMin:    opts.PoseGate.VisMin,
-			FaceMax:   opts.PoseGate.FaceMax,
-			KeepRatio: opts.PoseGate.KeepRatio,
-
-			HeadEnable:    opts.PoseGate.HeadFilterEnable,
-			HeadModelPath: opts.PoseGate.HeadModel,
-			HeadFrac:      opts.PoseGate.HeadFrac,
-		}, opts.PoseGate.DllPath, opts.PoseGate.ModelPath)
+		gateOpts := poseGateOptions(opts)
+		gateOpts.Links = links
+		kept, dropped, gerr := pose.FilterSegments(gateCtx, ffmpegBin, src, spans, gateOpts,
+			opts.PoseGate.DllPath, opts.PoseGate.ModelPath)
 		cancelGate()
 		if gerr != nil {
+			if len(segs) == 0 {
+				highlightLogFailure("全片姿态扫描", base, src, gerr)
+				return
+			}
 			log.Printf("[HIGHLIGHT] ⚠️ %s 姿态门异常（放行全部段）: %v", base, gerr)
 		} else {
 			log.Printf("[HIGHLIGHT] 🧍 %s 姿态门: %d 段 → %d 段（砍 %d）", base, len(segs), len(kept), dropped)
@@ -1393,7 +1448,7 @@ func highlightQueueSnapshotCompute() HighlightQueueSnapshot {
 		Running:         IsRunning(),
 		GateEnabled:     cfg.Builtin.HighlightPoseGate != nil && cfg.Builtin.HighlightPoseGate.Enable,
 		ScanIntervalMin: int(highlightScanInterval / time.Minute),
-		Workers:         cfg.Builtin.HighlightAnalyzeWorkers,
+		Workers:         highlightWorkerLimit(cfg.Builtin),
 		QueueHead:       []HighlightQueueItem{},
 		Currents:        []HighlightCurrent{},
 		RecentDone:      []HighlightDoneItem{},

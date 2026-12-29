@@ -30,10 +30,14 @@ const (
 	kREye = 2
 	kLSho = 5
 	kRSho = 6
+	kLElb = 7
+	kRElb = 8
 	kLWri = 9
 	kRWri = 10
 	kLHip = 11
 	kRHip = 12
+	kLKne = 13
+	kRKne = 14
 	kLAnk = 15
 	kRAnk = 16
 )
@@ -54,12 +58,15 @@ type FramePose struct {
 }
 
 // FrameFeatures 单帧语义特征（语义与 MediaPipe 版对齐）。
+// HasKpts/Kpts 保留 YOLO 原始 17 个关键点，供动力学门头零额外推理开销复用。
 type FrameFeatures struct {
 	Detected bool
 	VisRatio float64
 	FaceFrac float64
 	ExtH     float64
 	Aspect   float64
+	HasKpts  bool         `json:"-"`
+	Kpts     [17]Landmark `json:"-"`
 }
 
 // FeaturesFromFrame 把一帧关键点转成语义特征。
@@ -81,7 +88,7 @@ func FeaturesFromFrame(fp *FramePose, frameW, frameH int) *FrameFeatures {
 	}
 	le, re := fp.Kpts[kLEye], fp.Kpts[kREye]
 	face := math.Hypot(le.X-re.X, le.Y-re.Y)
-	out := &FrameFeatures{Detected: len(vs) >= 4}
+	out := &FrameFeatures{Detected: len(vs) >= 4, HasKpts: true, Kpts: fp.Kpts}
 	if !out.Detected {
 		return out
 	}
