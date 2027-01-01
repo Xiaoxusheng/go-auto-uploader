@@ -5,11 +5,35 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+func TestSingleConsoleFavicon(t *testing.T) {
+	icons := regexp.MustCompile(`(?i)<link\s+[^>]*\brel=["'](?:shortcut\s+)?icon["'][^>]*>`).FindAllString(IndexHTML, -1)
+	if len(icons) != 1 {
+		t.Fatalf("控制台需要唯一的品牌图标，实际为 %d 个", len(icons))
+	}
+	href := regexp.MustCompile(`href="data:image/svg\+xml,([^"]+)"`).FindStringSubmatch(icons[0])
+	if href == nil {
+		t.Fatal("缺少离线 SVG 图标")
+	}
+	svg, err := url.PathUnescape(href[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	logo, err := os.ReadFile("logo.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svg != strings.TrimSpace(strings.ReplaceAll(string(logo), "\r\n", "\n")) {
+		t.Fatal("站点图标与 web/logo.svg 不一致，请重新执行 node web/console/sync-assets.mjs")
+	}
+}
 
 // 从实际入口跟踪 Vite 产物。重建会改变文件名，漏带按需加载的模块则可能只在手机或打开动效时暴露。
 func TestConsoleAssets(t *testing.T) {

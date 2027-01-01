@@ -8,6 +8,11 @@ const css = files.find(name => /^console-.*\.css$/.test(name))
 if (!js || !css) throw new Error('控制台资源构建不完整')
 
 const source = await readFile(html, 'utf8')
+// 浏览器标签与桌面控制台共用品牌源文件。只发布一个图标，避免旧图标被浏览器优先选中。
+const logo = (await readFile(new URL('../logo.svg', import.meta.url), 'utf8')).trim().replace(/\r\n/g, '\n')
+const icon = '<link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,' + encodeURIComponent(logo) + '">'
+const iconTag = /<link\s+rel="icon"[^>]*>/g
+if (source.match(iconTag)?.length !== 1) throw new Error('控制台入口应只包含一个站点图标')
 const marker = /<!-- console:assets -->[\s\S]*?<!-- console:end -->/
 if (!marker.test(source)) throw new Error('未找到控制台资源占位')
 
@@ -19,7 +24,7 @@ const tags = [
   '<!-- console:end -->',
 ].join(eol + '    ')
 
-await writeFile(html, source.replace(marker, tags))
+await writeFile(html, source.replace(iconTag, icon).replace(marker, tags))
 
 // 归集核心开源依赖许可证，随嵌入产物一同留档
 const licenses = []
